@@ -1,3 +1,20 @@
+# Tyrell-DM32UV
+
+A modified version of [donttellmeimcute/DM32-nxdn-p25](https://github.com/donttellmeimcute/DM32-nxdn-p25) for the Baofeng
+DM-32UV, changed in December 2026. All the radio's modes are the work of that project, of
+[RadioFoundry](https://github.com/RadioFoundry/RadioFoundry) and of [Open25-DM32](https://github.com/tylerwatt12/Open25-DM32);
+their README follows below. Same license: [GPL-3.0](LICENSE).
+
+Added here, under Tools > Signal tools: **Band waterfall, Night watch, Spirit box, Signal hunter, Daisy** and
+**Waterfall pictures**, and a start screen of its own. What they do and what has been tested:
+[docs/explorer-tools.md](docs/explorer-tools.md).
+
+Build: `python3 tools/build_current.py --signal-tools`
+
+Experimental, at your own risk. Back up the radio first, and transmit only where your license allows it.
+
+---
+
 # DM32-nxdn-p25 — NXDN-P25-DM32 multimodo para el Baofeng DM-32UV
 
 **[TETRA RX · DM-32UV y DM-1801 Pro](docs/tetra-rx.md)** · Perfil experimental TMO/DMO, solo recepción. Incluye TMO y DMO en el VFO, canales de memoria, CPS y voz en claro con las tablas de ETSI que añade el usuario en el flasher.

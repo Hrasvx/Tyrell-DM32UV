@@ -1,0 +1,4793 @@
+diff --git a/boards/dm32/freertos_board.h b/boards/dm32/freertos_board.h
+index 30ab0d65a248cbfc8fbac10e40eca71e8a0bf9fb..244627bb56ffe876427189c060804146454a5fa7 100644
+--- a/boards/dm32/freertos_board.h
++++ b/boards/dm32/freertos_board.h
+@@ -14,7 +14,13 @@
+ #if CONFIG_P25 && CONFIG_NXDN && CONFIG_YSF
+ // Keep the full YSF image's LTO startup path inside the static stack margin.
+ #define START_TASK_STACK        704
++#if CONFIG_MONITOR_SCAN && CONFIG_CW
++// The explorer tools' screens shift LTO's inlining in the UI task: 72 words more, reserved in the heap as well.
++#define UI_TASK_STACK_WORDS	576
++#define configTOTAL_HEAP_SIZE   (32 * 1024 + 512 + 4 * (START_TASK_STACK - 640) + 4 * (UI_TASK_STACK_WORDS - 504))
++#else
+ #define configTOTAL_HEAP_SIZE   (32 * 1024 + 512 + 4 * (START_TASK_STACK - 640))
++#endif
+ #else
+ // Smaller digital-mode sets can use larger task frames after LTO.
+ // Add space for those stacks while keeping the same heap headroom.
+diff --git a/core/radio/airpic.c b/core/radio/airpic.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..4f5463a4e7a748bc649c109212f7fbfbeb141a3f
+--- /dev/null
++++ b/core/radio/airpic.c
+@@ -0,0 +1,280 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++/* Copyright (c) 2026 Tyrell */
++/* Pictures drawn on a waterfall by sound (airpic.h). The tones sit on the 31.25 Hz steps of a 256 sample period, so one
++ * table and an index for each lit dot make a chord: no phase to keep, and a dot lit in two lines sounds on unbroken. */
++#include "config.h"
++#if CONFIG_CW && CONFIG_MONITOR_SCAN
++#include "radio/airpic.h"
++
++#define PICTURE (AIRPIC_SIZE * AIRPIC_ROW)
++#define FADE 32u			// samples from one chord to the next: no clicks
++
++static const int16_t sine[256] = {
++	0, 804, 1608, 2410, 3212, 4011, 4808, 5602, 6393, 7179, 7962, 8739, 9512, 10278, 11039, 11793,
++	12539, 13279, 14010, 14732, 15446, 16151, 16846, 17530, 18204, 18868, 19519, 20159, 20787, 21403, 22005, 22594,
++	23170, 23731, 24279, 24811, 25329, 25832, 26319, 26790, 27245, 27683, 28105, 28510, 28898, 29268, 29621, 29956,
++	30273, 30571, 30852, 31113, 31356, 31580, 31785, 31971, 32137, 32285, 32412, 32521, 32609, 32678, 32728, 32757,
++	32767, 32757, 32728, 32678, 32609, 32521, 32412, 32285, 32137, 31971, 31785, 31580, 31356, 31113, 30852, 30571,
++	30273, 29956, 29621, 29268, 28898, 28510, 28105, 27683, 27245, 26790, 26319, 25832, 25329, 24811, 24279, 23731,
++	23170, 22594, 22005, 21403, 20787, 20159, 19519, 18868, 18204, 17530, 16846, 16151, 15446, 14732, 14010, 13279,
++	12539, 11793, 11039, 10278, 9512, 8739, 7962, 7179, 6393, 5602, 4808, 4011, 3212, 2410, 1608, 804,
++	0, -804, -1608, -2410, -3212, -4011, -4808, -5602, -6393, -7179, -7962, -8739, -9512, -10278, -11039, -11793,
++	-12539, -13279, -14010, -14732, -15446, -16151, -16846, -17530, -18204, -18868, -19519, -20159, -20787, -21403, -22005, -22594,
++	-23170, -23731, -24279, -24811, -25329, -25832, -26319, -26790, -27245, -27683, -28105, -28510, -28898, -29268, -29621, -29956,
++	-30273, -30571, -30852, -31113, -31356, -31580, -31785, -31971, -32137, -32285, -32412, -32521, -32609, -32678, -32728, -32757,
++	-32767, -32757, -32728, -32678, -32609, -32521, -32412, -32285, -32137, -31971, -31785, -31580, -31356, -31113, -30852, -30571,
++	-30273, -29956, -29621, -29268, -28898, -28510, -28105, -27683, -27245, -26790, -26319, -25832, -25329, -24811, -24279, -23731,
++	-23170, -22594, -22005, -21403, -20787, -20159, -19519, -18868, -18204, -17530, -16846, -16151, -15446, -14732, -14010, -13279,
++	-12539, -11793, -11039, -10278, -9512, -8739, -7962, -7179, -6393, -5602, -4808, -4011, -3212, -2410, -1608, -804,
++};
++
++// One bit for each dot, the leftmost first
++static const uint8_t pics[AIRPIC_COUNT][AIRPIC_SIZE][AIRPIC_SIZE / 8u] = {
++	{
++		{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x00, 0x00, 0x03, 0x80, 0x00, 0x00, 0x00, 0x00 },
++		{ 0xC0, 0x00, 0x00, 0x00, 0x03, 0xC0, 0x00, 0x00, 0x00, 0x00 },
++		{ 0xE0, 0x00, 0x00, 0x00, 0x03, 0xF0, 0x00, 0x00, 0x00, 0x00 },
++		{ 0xF0, 0x00, 0x00, 0x00, 0x03, 0xF8, 0x00, 0x00, 0x00, 0x00 },
++		{ 0xF8, 0x00, 0x00, 0x00, 0x03, 0xFC, 0x00, 0x00, 0x00, 0x00 },
++		{ 0xFC, 0x00, 0x00, 0x00, 0x03, 0xFE, 0x00, 0x00, 0x00, 0x00 },
++		{ 0xFF, 0x00, 0x00, 0x00, 0x03, 0xFF, 0x00, 0x00, 0x00, 0x00 },
++		{ 0xFF, 0x80, 0x00, 0x00, 0x03, 0xFF, 0x80, 0x00, 0x00, 0x00 },
++		{ 0xFF, 0xC0, 0x00, 0x00, 0x03, 0xFF, 0xC0, 0x00, 0x00, 0x00 },
++		{ 0xFF, 0xE0, 0x00, 0x00, 0x03, 0xFF, 0xC0, 0x00, 0x00, 0x00 },
++		{ 0xFF, 0xF0, 0x00, 0x00, 0x03, 0xFF, 0xC0, 0x00, 0x00, 0x00 },
++		{ 0xFF, 0xF0, 0x00, 0x00, 0x03, 0xFF, 0xC0, 0x00, 0x00, 0x00 },
++		{ 0xFF, 0xF0, 0x00, 0x00, 0x03, 0xFF, 0xC0, 0x00, 0x00, 0x00 },
++		{ 0xFF, 0xF0, 0x00, 0x00, 0x03, 0xFF, 0xC0, 0x00, 0x00, 0x00 },
++		{ 0xFF, 0xF0, 0x00, 0x00, 0x03, 0xFF, 0xC0, 0x00, 0x00, 0x00 },
++		{ 0xFF, 0xF0, 0x00, 0x00, 0x03, 0xFF, 0xC0, 0x00, 0x00, 0x00 },
++		{ 0xFF, 0xF0, 0x00, 0x00, 0x03, 0xFF, 0xC0, 0x00, 0x00, 0x00 },
++		{ 0xFF, 0xF0, 0x00, 0x00, 0x03, 0xFF, 0xC0, 0x00, 0x00, 0x00 },
++		{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xC0, 0x00, 0x3F, 0xFE },
++		{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xC0, 0x00, 0x7F, 0xFC },
++		{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xC0, 0x00, 0xFF, 0xF8 },
++		{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xC0, 0x01, 0xFF, 0xF0 },
++		{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xC0, 0x07, 0xFF, 0xE0 },
++		{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xC0, 0x0F, 0xFF, 0xC0 },
++		{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xC0, 0x1F, 0xFF, 0x00 },
++		{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xC0, 0x3F, 0xFE, 0x00 },
++		{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xC0, 0x7F, 0xFC, 0x00 },
++		{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xC1, 0xFF, 0xF8, 0x00 },
++		{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xC3, 0xFF, 0xF0, 0x00 },
++		{ 0xFF, 0xF0, 0x00, 0x00, 0x03, 0xFF, 0x87, 0xFF, 0xE0, 0x00 },
++		{ 0xFF, 0xF0, 0x00, 0x00, 0x03, 0xFE, 0x0F, 0xFF, 0xC0, 0x00 },
++		{ 0xFF, 0xF0, 0x00, 0x00, 0x03, 0xFC, 0x1F, 0xFF, 0x00, 0x00 },
++		{ 0xFF, 0xF0, 0x00, 0x00, 0x03, 0xF8, 0x3F, 0xFE, 0x00, 0x00 },
++		{ 0xFF, 0xF0, 0x00, 0x00, 0x03, 0xF0, 0x7F, 0xFC, 0x00, 0x00 },
++		{ 0xFF, 0xF0, 0x00, 0x00, 0x03, 0xE0, 0xFF, 0xF8, 0x00, 0x00 },
++		{ 0xFF, 0xF0, 0x00, 0x00, 0x03, 0xC3, 0xFF, 0xF0, 0x00, 0x00 },
++		{ 0xFF, 0xF0, 0x00, 0x00, 0x03, 0x07, 0xFF, 0xF8, 0x00, 0x00 },
++		{ 0xFF, 0xF0, 0x00, 0x00, 0x02, 0x0F, 0xFF, 0xFC, 0x00, 0x00 },
++		{ 0xFF, 0xF0, 0x00, 0x00, 0x00, 0x1F, 0xFF, 0xFE, 0x00, 0x00 },
++		{ 0xFF, 0xF0, 0x00, 0x00, 0x00, 0x7F, 0xFF, 0xFF, 0x00, 0x00 },
++		{ 0xFF, 0xF0, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0x80, 0x00 },
++		{ 0xFF, 0xF0, 0x00, 0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xC0, 0x00 },
++		{ 0xFF, 0xF0, 0x00, 0x00, 0x03, 0xFF, 0xF7, 0xFF, 0xE0, 0x00 },
++		{ 0xFF, 0xE0, 0x00, 0x00, 0x07, 0xFF, 0xC3, 0xFF, 0xF8, 0x00 },
++		{ 0xFF, 0x80, 0x00, 0x00, 0x0F, 0xFF, 0x81, 0xFF, 0xFC, 0x00 },
++		{ 0xFF, 0x00, 0x00, 0x00, 0x1F, 0xFF, 0x00, 0xFF, 0xFE, 0x00 },
++		{ 0xFE, 0x00, 0x00, 0x00, 0x7F, 0xFE, 0x00, 0x7F, 0xFF, 0x00 },
++		{ 0xFC, 0x00, 0x00, 0x00, 0xFF, 0xFC, 0x00, 0x3F, 0xFF, 0x80 },
++		{ 0xF0, 0x00, 0x00, 0x01, 0xFF, 0xF8, 0x00, 0x1F, 0xFF, 0xC0 },
++		{ 0xE0, 0x00, 0x00, 0x03, 0xFF, 0xE0, 0x00, 0x0F, 0xFF, 0xE0 },
++		{ 0xC0, 0x00, 0x00, 0x07, 0xFF, 0xC0, 0x00, 0x07, 0xFF, 0xF0 },
++		{ 0x00, 0x00, 0x00, 0x0F, 0xFF, 0x80, 0x00, 0x03, 0xFF, 0xF8 },
++		{ 0x00, 0x00, 0x00, 0x3F, 0xFF, 0x00, 0x00, 0x01, 0xFF, 0xFC },
++		{ 0x00, 0x00, 0x00, 0x7F, 0xFE, 0x00, 0x00, 0x00, 0xFF, 0xFE },
++		{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
++	},
++	{
++		{ 0x00, 0x00, 0x00, 0x00, 0x7F, 0xFE, 0x00, 0x00, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x00, 0x07, 0xFF, 0xFF, 0xE0, 0x00, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x00, 0x3F, 0xFF, 0xFF, 0xFC, 0x00, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x01, 0xFF, 0xC0, 0x03, 0xFF, 0x80, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x07, 0xF8, 0x00, 0x00, 0x1F, 0xE0, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x0F, 0xE0, 0x00, 0x00, 0x07, 0xF0, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x3F, 0x00, 0x00, 0x00, 0x00, 0xFC, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x7C, 0x00, 0x00, 0x00, 0x00, 0x3E, 0x00, 0x00 },
++		{ 0x00, 0x01, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x1D, 0x80, 0x00 },
++		{ 0x00, 0x03, 0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xC0, 0x00 },
++		{ 0x00, 0x07, 0xA0, 0x00, 0x00, 0x00, 0x00, 0x05, 0xE0, 0x00 },
++		{ 0x00, 0x0F, 0x10, 0x00, 0x00, 0x00, 0x00, 0x18, 0xF0, 0x00 },
++		{ 0x00, 0x1E, 0x1C, 0x00, 0x00, 0x00, 0x00, 0x38, 0x78, 0x00 },
++		{ 0x00, 0x3C, 0x1E, 0x00, 0x00, 0x00, 0x00, 0x78, 0x3C, 0x00 },
++		{ 0x00, 0x78, 0x0F, 0x80, 0x00, 0x00, 0x01, 0xF0, 0x1E, 0x00 },
++		{ 0x00, 0xF0, 0x0F, 0xC0, 0x00, 0x00, 0x03, 0xF0, 0x0F, 0x00 },
++		{ 0x00, 0xE0, 0x0F, 0xE0, 0x00, 0x00, 0x07, 0xF0, 0x07, 0x00 },
++		{ 0x01, 0xE0, 0x0E, 0x78, 0x00, 0x00, 0x1E, 0x60, 0x07, 0x80 },
++		{ 0x03, 0xC0, 0x06, 0x3C, 0x00, 0x00, 0x3C, 0x60, 0x03, 0xC0 },
++		{ 0x03, 0x80, 0x07, 0x1E, 0x00, 0x00, 0x78, 0xE0, 0x01, 0xC0 },
++		{ 0x07, 0x80, 0x07, 0x07, 0x80, 0x01, 0xE0, 0xC0, 0x01, 0xE0 },
++		{ 0x0F, 0x00, 0x03, 0x03, 0xC0, 0x03, 0xC0, 0xC0, 0x00, 0xF0 },
++		{ 0x0E, 0x00, 0x03, 0x81, 0xF0, 0x0F, 0x81, 0xC0, 0x00, 0x70 },
++		{ 0x1E, 0x00, 0x03, 0x80, 0x78, 0x1E, 0x01, 0x80, 0x00, 0x78 },
++		{ 0x1C, 0x00, 0x01, 0x80, 0x3C, 0x3C, 0x01, 0x80, 0x00, 0x38 },
++		{ 0x1C, 0x00, 0x01, 0xC0, 0x0F, 0x70, 0x03, 0x80, 0x00, 0x38 },
++		{ 0x3C, 0x00, 0x01, 0xC0, 0x07, 0x80, 0x03, 0x80, 0x00, 0x3C },
++		{ 0x38, 0x00, 0x00, 0xC0, 0x03, 0xE0, 0x03, 0x00, 0x00, 0x1C },
++		{ 0x38, 0x00, 0x00, 0xE0, 0x0C, 0xF0, 0x07, 0x00, 0x00, 0x1C },
++		{ 0x70, 0x00, 0x00, 0xE0, 0x1E, 0x78, 0x07, 0x00, 0x00, 0x0E },
++		{ 0x70, 0x00, 0x00, 0x60, 0x3C, 0x3C, 0x06, 0x00, 0x00, 0x0E },
++		{ 0x70, 0x00, 0x00, 0x70, 0xF0, 0x0F, 0x0E, 0x00, 0x00, 0x0E },
++		{ 0x70, 0x00, 0x00, 0x71, 0xE0, 0x07, 0x8E, 0x00, 0x00, 0x0E },
++		{ 0xF0, 0x00, 0x00, 0x37, 0x80, 0x03, 0xCC, 0x00, 0x00, 0x0F },
++		{ 0xE0, 0x00, 0x00, 0x0F, 0x00, 0x00, 0xDC, 0x00, 0x00, 0x07 },
++		{ 0xE0, 0x00, 0x00, 0x3E, 0x00, 0x00, 0x5C, 0x00, 0x00, 0x07 },
++		{ 0xE0, 0x00, 0x00, 0x78, 0x00, 0x00, 0x18, 0x00, 0x00, 0x07 },
++		{ 0xE0, 0x00, 0x00, 0xF0, 0x00, 0x00, 0x3B, 0x00, 0x00, 0x07 },
++		{ 0xE0, 0x00, 0x03, 0xCC, 0x00, 0x00, 0x3B, 0xC0, 0x00, 0x07 },
++		{ 0xE0, 0x00, 0x07, 0x8C, 0x00, 0x00, 0x31, 0xE0, 0x00, 0x07 },
++		{ 0xE0, 0x00, 0x0F, 0x0E, 0x00, 0x00, 0x70, 0xF0, 0x00, 0x07 },
++		{ 0xE0, 0x00, 0x3E, 0x0E, 0x00, 0x00, 0x70, 0x3C, 0x00, 0x07 },
++		{ 0xE0, 0x00, 0x78, 0x06, 0x00, 0x00, 0x60, 0x1E, 0x00, 0x07 },
++		{ 0xE0, 0x00, 0xF0, 0x07, 0x00, 0x00, 0xE0, 0x0F, 0x80, 0x07 },
++		{ 0xE0, 0x03, 0xC0, 0x07, 0x00, 0x00, 0xE0, 0x03, 0xC0, 0x07 },
++		{ 0xE0, 0x07, 0x80, 0x03, 0x00, 0x00, 0xC0, 0x01, 0xE0, 0x07 },
++		{ 0xF0, 0x1E, 0x00, 0x03, 0x80, 0x01, 0xC0, 0x00, 0x78, 0x0F },
++		{ 0x70, 0x3C, 0x00, 0x03, 0x80, 0x01, 0xC0, 0x00, 0x3C, 0x0E },
++		{ 0x70, 0x78, 0x00, 0x01, 0x80, 0x00, 0x00, 0x00, 0x1E, 0x0E },
++		{ 0x71, 0xFF, 0xFF, 0xFD, 0xDF, 0xFF, 0xFF, 0xFF, 0xFF, 0x8E },
++		{ 0x73, 0xFF, 0xFF, 0xFD, 0xDF, 0xFF, 0xFF, 0xFF, 0xFF, 0xCE },
++		{ 0x27, 0xFF, 0xFF, 0xFC, 0xDF, 0xFF, 0xFF, 0xFF, 0xFF, 0xE4 },
++		{ 0x20, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x1C },
++		{ 0x3C, 0x00, 0x00, 0x00, 0xE0, 0x07, 0x00, 0x00, 0x00, 0x3C },
++		{ 0x1C, 0x00, 0x00, 0x00, 0x60, 0x06, 0x00, 0x00, 0x00, 0x38 },
++		{ 0x1C, 0x00, 0x00, 0x00, 0x60, 0x06, 0x00, 0x00, 0x00, 0x38 },
++		{ 0x1E, 0x00, 0x00, 0x00, 0x70, 0x0E, 0x00, 0x00, 0x00, 0x78 },
++		{ 0x0E, 0x00, 0x00, 0x00, 0x30, 0x0C, 0x00, 0x00, 0x00, 0x70 },
++		{ 0x0F, 0x00, 0x00, 0x00, 0x30, 0x0C, 0x00, 0x00, 0x00, 0xF0 },
++		{ 0x07, 0x80, 0x00, 0x00, 0x38, 0x1C, 0x00, 0x00, 0x01, 0xE0 },
++		{ 0x03, 0x80, 0x00, 0x00, 0x18, 0x1C, 0x00, 0x00, 0x01, 0xC0 },
++		{ 0x03, 0xC0, 0x00, 0x00, 0x18, 0x18, 0x00, 0x00, 0x03, 0xC0 },
++		{ 0x01, 0xE0, 0x00, 0x00, 0x1C, 0x38, 0x00, 0x00, 0x07, 0x80 },
++		{ 0x00, 0xE0, 0x00, 0x00, 0x1C, 0x38, 0x00, 0x00, 0x07, 0x00 },
++		{ 0x00, 0xF0, 0x00, 0x00, 0x0C, 0x30, 0x00, 0x00, 0x0F, 0x00 },
++		{ 0x00, 0x78, 0x00, 0x00, 0x0E, 0x70, 0x00, 0x00, 0x1E, 0x00 },
++		{ 0x00, 0x3C, 0x00, 0x00, 0x0E, 0x70, 0x00, 0x00, 0x3C, 0x00 },
++		{ 0x00, 0x1E, 0x00, 0x00, 0x06, 0x60, 0x00, 0x00, 0x78, 0x00 },
++		{ 0x00, 0x0F, 0x00, 0x00, 0x07, 0xE0, 0x00, 0x00, 0xF0, 0x00 },
++		{ 0x00, 0x07, 0xC0, 0x00, 0x07, 0xE0, 0x00, 0x03, 0xE0, 0x00 },
++		{ 0x00, 0x03, 0xE0, 0x00, 0x03, 0xC0, 0x00, 0x07, 0xC0, 0x00 },
++		{ 0x00, 0x01, 0xF8, 0x00, 0x03, 0xC0, 0x00, 0x1F, 0x80, 0x00 },
++		{ 0x00, 0x00, 0x7C, 0x00, 0x03, 0xC0, 0x00, 0x3E, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x3F, 0x00, 0x01, 0x80, 0x00, 0xFC, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x0F, 0xE0, 0x01, 0x80, 0x07, 0xF0, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x07, 0xF8, 0x01, 0x80, 0x1F, 0xE0, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x01, 0xFF, 0xC0, 0x03, 0xFF, 0x80, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x00, 0x3F, 0xFE, 0x7F, 0xFC, 0x00, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x00, 0x07, 0xFF, 0x7F, 0xE0, 0x00, 0x00, 0x00 },
++		{ 0x00, 0x00, 0x00, 0x00, 0x7F, 0xFE, 0x00, 0x00, 0x00, 0x00 },
++	},
++};
++
++typedef struct {
++	uint8_t n, gain;		// lit dots, and how strong each one is
++	uint8_t bin[AIRPIC_SIZE];
++} chord_t;
++
++static struct {
++	chord_t chord[2];
++	uint32_t at, end;		// samples made so far, and in all
++	uint8_t pic;
++	bool sideways;
++} now;
++
++bool airpic_dot(unsigned pic, unsigned x, unsigned y)
++{
++	return pic < AIRPIC_COUNT && x < AIRPIC_SIZE && y < AIRPIC_SIZE && (pics[pic][y][x / 8u] & (0x80u >> (x % 8u)));
++}
++
++bool airpic_sent(unsigned pic, bool sideways, unsigned row, unsigned col)
++{
++	unsigned last = AIRPIC_SIZE - 1u;
++	return row <= last && col <= last && (sideways ? airpic_dot(pic, row, last - col) : airpic_dot(pic, col, last - row));
++}
++
++// Many tones share the loudness, but not evenly: a line with a few dots shall not outshine the others
++static uint8_t gain(unsigned n)
++{
++	unsigned g = 30u;		// of 256: ten tones at most reach full scale together
++	while (g > 4u && g * g * n > 9700u)	// 256 / (2.6 * sqrt(n))
++		--g;
++	return (uint8_t)g;
++}
++
++static void load(chord_t *c, unsigned row)
++{
++	c->n = 0;
++	for (unsigned col = 0; col < AIRPIC_SIZE; ++col)
++		if (airpic_sent(now.pic, now.sideways, row, col))
++			c->bin[c->n++] = (uint8_t)(AIRPIC_BIN + col);
++	c->gain = gain(c->n);
++}
++
++void airpic_start(unsigned pic, bool sideways)
++{
++	now.pic = (uint8_t)pic;
++	now.sideways = sideways;
++	now.chord[1].n = 0;
++	now.at = 0;
++	now.end = pic >= AIRPIC_COUNT ? 0 : AIRPIC_LEAD + PICTURE + FADE;
++}
++
++static int32_t sound(const chord_t *c, uint32_t at)
++{
++	int32_t v = 0;
++	for (unsigned i = 0; i < c->n; ++i) {
++		uint32_t k = c->bin[i];
++		v += sine[(k * at + k * k * 13u / 8u) & 255u];	// the phases spread out, so the peaks don't meet
++	}
++	return v / 256 * c->gain;
++}
++
++static int32_t picture(uint32_t at)
++{
++	uint32_t row = at / AIRPIC_ROW, in = at % AIRPIC_ROW;
++	chord_t *c = &now.chord[row & 1u];
++	if (!in)
++		load(c, row);			// past the last line: an empty one, to fade into
++	int32_t v = sound(c, at);
++	if (in < FADE)
++		v = (v * (int32_t)in + sound(&now.chord[~row & 1u], at) * (int32_t)(FADE - in)) / (int32_t)FADE;
++	return v;
++}
++
++size_t airpic_read(int16_t *out, size_t max)
++{
++	size_t n = 0;
++	for (; n < max && now.at < now.end; ++n, ++now.at) {
++		int32_t v = now.at < AIRPIC_LEAD ? 0 : picture(now.at - AIRPIC_LEAD);
++		out[n] = (int16_t)(v > 32767 ? 32767 : v < -32767 ? -32767 : v);
++	}
++	return n;
++}
++#endif
+diff --git a/core/radio/airpic.h b/core/radio/airpic.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..900dd700b6b81038f823d008aaac893d8cf59990
+--- /dev/null
++++ b/core/radio/airpic.h
+@@ -0,0 +1,33 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++/* Copyright (c) 2026 Tyrell */
++/* Pictures drawn on a waterfall by sound: every line of a picture is a chord, one tone for each lit dot. 80 dots from
++ * 438 to 2906 Hz, as an FM voice channel carries them, and 80 lines of 152 ms. One picture sounds at a time: it is
++ * started by the radio task while nothing plays, and read by the audio side. */
++#ifndef RADIO_AIRPIC_H
++#define RADIO_AIRPIC_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define AIRPIC_SIZE 80u
++#define AIRPIC_ROW 1216u			// samples at 8 kHz: 152 ms
++#define AIRPIC_ROW_MS (AIRPIC_ROW / 8u)
++#define AIRPIC_MS (AIRPIC_SIZE * AIRPIC_ROW_MS)
++#define AIRPIC_BIN 14u				// the first dot's tone, in steps of 31.25 Hz
++
++enum { AIRPIC_HX, AIRPIC_PENTAGRAM, AIRPIC_COUNT };
++
++// A dot of the picture as seen: x from the left, y from the top
++bool airpic_dot(unsigned pic, unsigned x, unsigned y);
++// A dot of the line sent as number row, col counted from the lowest tone. Falling: for a waterfall with the newest line
++// on top, so the picture's last line goes first. Sideways: for one that runs from left to right with high tones on top
++bool airpic_sent(unsigned pic, bool sideways, unsigned row, unsigned col);
++
++#define AIRPIC_LEAD 2400u			// silence first: receivers open their squelch
++#define AIRPIC_LEAD_MS (AIRPIC_LEAD / 8u)
++void airpic_start(unsigned pic, bool sideways);
++// The next samples, full scale 32767; fewer than max (then 0) at the end
++size_t airpic_read(int16_t *out, size_t max);
++
++#endif
+diff --git a/core/radio/beep.c b/core/radio/beep.c
+index 6dbcf2ca7a58f6fb32425e2433d8ff3191310d77..b37846a4223bdbacc9036d978b23badc19c9edce 100644
+--- a/core/radio/beep.c
++++ b/core/radio/beep.c
+@@ -108,6 +108,7 @@ static beep_seg_t cw_segment;
+ static uint16_t cw_pitch;
+ static int32_t cw_amp;
+ static bool cw_manual;
++static size_t (*req_read)(int16_t *out, size_t max);
+ #endif
+ 
+ #if CONFIG_SIG_TONES
+@@ -206,7 +207,7 @@ void beep_play(beep_t b, uint8_t level, bool shared)
+ {
+ 	bool custom = CONFIG_SIG_TONES && b == BEEP_CUSTOM;
+ #if CONFIG_CW
+-	custom = custom || b == BEEP_MORSE;
++	custom = custom || b == BEEP_MORSE || b == BEEP_SOURCE;
+ #endif
+ 	if (b <= BEEP_NONE || (b >= BEEP_COUNT && !custom) || level == 0) {
+ 		return;
+@@ -304,6 +305,24 @@ void beep_morse_cancel(void)
+ }
+ #endif
+ 
++#if CONFIG_CW
++void beep_custom_cancel(void)
++{
++	if (req_pattern == BEEP_CUSTOM || req_pattern == BEEP_SOURCE) {
++		req_pattern = BEEP_NONE;
++		STORE(req_seq, (uint8_t)(req_seq + 1u));
++	}
++}
++#endif
++
++#if CONFIG_CW
++void beep_play_source(size_t (*read)(int16_t *out, size_t max), uint8_t level)
++{
++	req_read = read;
++	beep_play(BEEP_SOURCE, level, false);
++}
++#endif
++
+ void beep_service(bool shared, uint32_t now_ms)
+ {
+ 	last_now = now_ms;
+@@ -437,6 +456,10 @@ static bool tone_mix(int16_t *spk)
+ 			cw_amp = (int32_t)req_level * AMP_PER_LEVEL;
+ 			segs = NULL;
+ 			count = 0;
++		} else if (cb_pattern == BEEP_SOURCE) {
++			cw_amp = (int32_t)req_level * AMP_PER_LEVEL;
++			segs = NULL;
++			count = 0;
+ 		} else
+ #endif
+ #if CONFIG_SIG_TONES
+@@ -460,6 +483,16 @@ static bool tone_mix(int16_t *spk)
+ 	}
+ 	cb_idle = 0;
+ 	stats.blocks++;
++#if CONFIG_CW
++	if (cb_pattern == BEEP_SOURCE) {	// never mixed into voice: the block is empty, no other buffer needed
++		size_t n = req_read(spk, AUDIO_BLOCK_SAMPLES);
++		for (size_t i = 0; i < n; i++) {
++			spk[i] = (int16_t)((int32_t)spk[i] * cw_amp / 32767);
++		}
++		cb_active = n == AUDIO_BLOCK_SAMPLES;
++		return true;
++	}
++#endif
+ 	for (int i = 0; i < AUDIO_BLOCK_SAMPLES; i++) {
+ 		int32_t v;
+ #if CONFIG_CW
+diff --git a/core/radio/beep.h b/core/radio/beep.h
+index 024adf524023485b7dc861061dc07abe830496e5..f6689b8934626263c4936ff4ca1b5577303eb7fd 100644
+--- a/core/radio/beep.h
++++ b/core/radio/beep.h
+@@ -13,6 +13,7 @@
+ #ifndef RADIO_BEEP_H
+ #define RADIO_BEEP_H
+ 
++#include <stddef.h>
+ #include <stdint.h>
+ #include <stdbool.h>
+ #include "hal_audio.h"
+@@ -42,6 +43,7 @@ typedef enum {
+ // A signaling tone (sigtone.h): steps handed to beep_play_custom, not a fixed pattern. Not in the enum: it has no entry
+ // in the pattern table, and the beep reel and the debug link go through that
+ #define BEEP_CUSTOM	((beep_t)BEEP_COUNT)
++#define BEEP_SOURCE	((beep_t)(BEEP_COUNT + 2u))	// beep_play_source
+ 
+ typedef struct {
+ 	uint16_t hz;		// 0 = silence, BEEP_HZ_SWEEP = the sweep
+@@ -96,6 +98,10 @@ void beep_play_custom(const beep_seg_t *segs, uint8_t n, uint8_t level, bool sha
+ void beep_morse(const char *text, uint8_t len, uint8_t wpm, uint16_t pitch_hz, uint8_t level);
+ bool beep_morse_busy(void);
+ void beep_morse_cancel(void);
++void beep_custom_cancel(void);	// stop a beep_play_custom or beep_play_source sound
++// Play any sound: read gives the next samples (full scale 32767), fewer than max at the end. Called from the audio task,
++// not while voice streams. Set it up while beep_busy() is false
++void beep_play_source(size_t (*read)(int16_t *out, size_t max), uint8_t level);
+ #endif
+ // Every radio poll: stop the beep's own stream once the pattern is over (shared: the voice stream took over), and
+ // let the amplifier go once its hang has run out
+diff --git a/core/radio/daisy.h b/core/radio/daisy.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..f1892c01b135750aa87b6cd8313146071954220c
+--- /dev/null
++++ b/core/radio/daisy.h
+@@ -0,0 +1,50 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++/* Copyright (c) 2026 Tyrell */
++/* "Daisy Bell" (Harry Dacre, 1892, public domain) as single tones, an octave up: a narrow FM receiver cuts what is
++ * below 300 Hz. Pure data and the callsign and band checks its sender uses. */
++#ifndef DM32_DAISY_H
++#define DM32_DAISY_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define DAISY_BEAT_MS 300u
++#define DAISY_GAP_MS 30u		// between two notes
++#define DAISY_LISTEN_MS 500u		// before sending
++#define DAISY_SHORT 10u			// "Daisy, Daisy, give me your answer, do"
++typedef struct { uint8_t pitch, beats; } daisy_note_t;
++enum { DY_D, DY_E, DY_FS, DY_G, DY_A, DY_B, DY_C, DY_D2, DY_PITCHES };
++static const uint16_t daisy_hz[DY_PITCHES] = { 587, 659, 740, 784, 880, 988, 1047, 1175 };
++static const daisy_note_t daisy_notes[] = {
++	{ DY_D2, 3 }, { DY_B, 3 }, { DY_G, 3 }, { DY_D, 3 }, { DY_E, 1 }, { DY_FS, 1 }, { DY_G, 1 }, { DY_E, 2 }, { DY_G, 1 }, { DY_D, 6 },
++	{ DY_A, 3 }, { DY_D2, 3 }, { DY_B, 3 }, { DY_G, 3 }, { DY_E, 1 }, { DY_FS, 1 }, { DY_G, 1 }, { DY_A, 2 }, { DY_B, 1 }, { DY_A, 5 },
++	{ DY_B, 1 }, { DY_C, 1 }, { DY_B, 1 }, { DY_A, 1 }, { DY_D2, 2 }, { DY_B, 1 }, { DY_A, 1 }, { DY_G, 4 },
++	{ DY_A, 1 }, { DY_B, 2 }, { DY_G, 1 }, { DY_E, 2 }, { DY_G, 1 }, { DY_E, 1 }, { DY_D, 4 },
++	{ DY_D, 1 }, { DY_G, 2 }, { DY_B, 1 }, { DY_A, 2 }, { DY_D, 1 }, { DY_G, 2 }, { DY_B, 1 }, { DY_A, 1 },
++	{ DY_B, 1 }, { DY_C, 1 }, { DY_D2, 1 }, { DY_B, 1 }, { DY_G, 1 }, { DY_A, 2 }, { DY_D, 1 }, { DY_G, 6 },
++};
++#define DAISY_ALL ((uint8_t)(sizeof daisy_notes / sizeof daisy_notes[0]))
++
++// The 2 m and 70 cm amateur bands of Region 1, clear of the edges
++static inline bool daisy_band(uint32_t hz)
++{
++	return (hz >= 144012500u && hz <= 145987500u) || (hz >= 430012500u && hz <= 439987500u);
++}
++
++// A frequency in 100 Hz steps as radio_req_cw's WPM (low 8 bits) and pitch (the rest)
++static inline uint32_t daisy_arg(uint32_t hz) { return hz / 100u; }
++
++// The radio's name can be a callsign: 4 to 8 capitals and digits (/ for a suffix), both present
++static inline bool daisy_call(const char *s)
++{
++	unsigned n = 0, letters = 0, digits = 0;
++	for (; s[n]; ++n) {
++		bool letter = s[n] >= 'A' && s[n] <= 'Z', digit = s[n] >= '0' && s[n] <= '9';
++		if (!letter && !digit && s[n] != '/')
++			return false;
++		letters += letter;
++		digits += digit;
++	}
++	return n >= 4u && n <= 8u && letters >= 2u && digits;
++}
++#endif
+diff --git a/core/radio/explorer_sm.inc b/core/radio/explorer_sm.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..34e06ab6b13830f95e31410bebc780db7bd19ad1
+--- /dev/null
++++ b/core/radio/explorer_sm.inc
+@@ -0,0 +1,259 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++/* Copyright (c) 2026 Tyrell */
++/* Explorer tools, radio task side: band sweep, activity hits, listening on a bin and the broadcast hopper.
++ * Everything runs inside the monitor session, which owns the receiver, blocks every transmitter and restores the
++ * user's channel when it stops. Included by radio_sm.c. */
++
++static bool explorer_cfg_ok(const struct mc_cfg *c)
++{
++	if (!c->spectrum_only || c->auto_digital || c->list_count || c->filter != MC_ANALOG ||
++	    c->step < 6250u || c->hi <= c->lo || (c->hi - c->lo) % c->step ||
++	    (c->hi - c->lo) / c->step > RADIO_SWEEP_MAX || !monitor_allowed(c->lo, NULL) || !monitor_allowed(c->hi, NULL))
++		return false;
++	if (!c->hop_ms)
++		return true;
++#if CONFIG_BCAST_FM
++	return c->hop_ms >= 50u && radio_bcast_capable() && radio_bcast_band(c->lo) && radio_bcast_band(c->hi);
++#else
++	return false;
++#endif
++}
++
++static void explorer_start(radio_sm_t *sm, const struct mc_cfg *cfg, uint32_t now_ms)
++{
++	radio_monitor_view_t *v = &sm->view.monitor_scan;
++	v->sweep_base = v->sweep_seq;
++	sm->sweep_id = 0;
++	sm->sweep_held = 0;
++	sm->hunt = RADIO_HUNT_OFF;
++	v->sweep_hz = cfg->lo;
++	sm->hop_ready = false;
++	if (!v->hopping)			// a new session, perhaps somewhere else; a changed setting keeps the list
++		memset(sm->hop_weak, 0, sizeof sm->hop_weak);
++	sm->hop_since = now_ms;
++	sm->hop_rand ^= now_ms * 2654435761u;
++	if (!sm->hop_rand)
++		sm->hop_rand = 0x6D2B79F5u;
++}
++
++static void explorer_put(radio_sm_t *sm, uint32_t hz, int16_t dbm, bool open)
++{
++	const struct mc_cfg *c = &sm->monitor_session.scan.cfg;
++	radio_monitor_view_t *v = &sm->view.monitor_scan;
++	v->sweep[v->sweep_seq % RADIO_SWEEP_RING] = (radio_sweep_t){ .at = (uint16_t)((hz - c->lo) / c->step),
++		.dbm = (int8_t)(dbm < -127 ? -127 : dbm > 0 ? 0 : dbm), .open = open };
++	v->sweep_seq++;
++	v->sweep_hz = hz;
++}
++
++// A settled measurement of a band sweep, one for every tuning
++static void explorer_sample(radio_sm_t *sm, const struct mc_sample *sample, const radio_status_t *st)
++{
++	const struct mc_scan *scan = &sm->monitor_session.scan;
++	if (!sample->valid || sample->tune_id == sm->sweep_id || st->rssi_dbm >= 0)
++		return;
++	sm->sweep_id = sample->tune_id;
++	uint8_t sq = sm->monitor_saved_squelch ? sm->monitor_saved_squelch : 1u;
++	// The noise squelch tells a signal from raised noise on FM; AM has no such measure
++	bool open = st->rssi_dbm >= scan->cfg.threshold &&
++		(sm->view.am || st->noise < radio_sm_squelch_open_below(sq));
++	explorer_put(sm, scan->hz, st->rssi_dbm, open);
++	if (open || ++sm->sweep_held >= 4u) {	// each one published redraws the screen: a few at a time is smooth enough
++		sm->sweep_held = 0;
++		changed(sm);
++	}
++}
++
++// Stop on a raster position (RADIO_SWEEP_HERE: stay where the sweep is) and open the speaker
++static void explorer_listen(radio_sm_t *sm, uint32_t at, uint32_t hunt, uint32_t now_ms)
++{
++	struct mc_session *s = &sm->monitor_session;
++	struct mc_scan *scan = &s->scan;
++	radio_monitor_view_t *v = &sm->view.monitor_scan;
++	if (!s->owns_rx || s->restore_fault || !scan->cfg.band)
++		return;
++	uint32_t hz = scan->hz;
++	if (at != RADIO_SWEEP_HERE) {
++		if (at > (scan->cfg.hi - scan->cfg.lo) / scan->cfg.step)
++			return;
++		hz = scan->cfg.lo + at * scan->cfg.step;
++	}
++	if (!monitor_allowed(hz, NULL))
++		return;
++	bool retune = (hz != scan->hz || !scan->cfg.hop_ms) && !(hunt && sm->hunt && hz == scan->hz);
++	sm->hunt = (uint8_t)hunt;
++	sm->hunt_dbm = -160;
++	sm->hunt_open = false;
++	sm->hunt_since = sm->hunt_beat = now_ms;
++	scan->hz = hz;
++	++scan->tune_id;
++	scan->state = MC_PAUSED;
++	scan->peak = -160;
++	sm->monitor_clock = now_ms;
++	if (retune && !monitor_tune_profile(sm, hz, NULL)) {
++		(void)monitor_stop(sm, now_ms);
++		return;
++	}
++	v->manual_audio = true;
++	v->sweep_hz = hz;
++	monitor_audio(sm, !sm->view.am_unavailable && !sm->view.bcast_fault &&
++		(hunt == RADIO_HUNT_OFF || hunt == RADIO_HUNT_SPEAKER));
++	monitor_view_update(sm);
++}
++
++// The Signal hunter's beep for a level: closer together and higher the stronger the signal, 70 dB from end to end
++static uint32_t explorer_beat(int dbm, uint16_t *hz)
++{
++	uint32_t near = dbm <= -115 ? 0 : dbm >= -45 ? 70u : (uint32_t)(dbm + 115);
++	*hz = (uint16_t)(400u + near * 17u);
++	return 1200u - near * 15u;
++}
++
++// Ten levels a second, each the strongest of its readings: a digital handheld is on the air only half of the time
++static void explorer_hunt(radio_sm_t *sm, const radio_status_t *st, uint32_t now_ms)
++{
++	uint8_t sq = sm->monitor_saved_squelch ? sm->monitor_saved_squelch : 1u;
++	if (st->rssi_dbm < 0 && now_ms - sm->monitor_clock >= MONITOR_SETTLE_MS) {
++		if (st->rssi_dbm > sm->hunt_dbm)
++			sm->hunt_dbm = st->rssi_dbm;
++		sm->hunt_open |= sm->view.am || st->noise < radio_sm_squelch_open_below(sq);
++	}
++	if (now_ms - sm->hunt_since >= 100u && sm->hunt_dbm > -160) {
++		sm->view.monitor_scan.rssi_dbm = sm->hunt_dbm;
++		explorer_put(sm, sm->monitor_session.scan.hz, sm->hunt_dbm, sm->hunt_open);
++		sm->hunt_since = now_ms;
++		sm->hunt_dbm = -160;
++		sm->hunt_open = false;
++		changed(sm);
++	}
++	uint16_t hz;
++	if (sm->hunt != RADIO_HUNT_BEEPS || now_ms - sm->hunt_beat < explorer_beat(sm->view.monitor_scan.rssi_dbm, &hz))
++		return;
++	sm->hunt_beat = now_ms;
++	sm->hunt_beats++;
++#if CONFIG_BEEP && CONFIG_SIG_TONES
++	const beep_seg_t tone = { .hz = hz, .ms = 45 };
++	uint8_t level = beep_level_now(sm);	// the volume knob counts, but key beeps turned off do not silence the hunt
++	beep_play_custom(&tone, 1, level ? level : 40, false);
++#endif
++}
++
++// While listening: the meter, and the broadcast receiver's volume
++static void explorer_meter(radio_sm_t *sm, uint32_t now_ms)
++{
++	radio_status_t st = { 0 };
++#if CONFIG_BCAST_FM
++	if (sm->view.bcast)
++		bcast_status(sm, &st);
++	else
++#endif
++		board.radio->status(&st);
++	radio_monitor_view_t *v = &sm->view.monitor_scan;
++	if (sm->hunt == RADIO_HUNT_MIC) {
++		uint8_t mic = board.power != NULL && board.power->mic_level != NULL ? board.power->mic_level() : 0;
++		if (now_ms - sm->hunt_since >= 60u) {
++			sm->hunt_since = now_ms;
++			explorer_put(sm, sm->monitor_session.scan.hz, (int16_t)(RADIO_MIC_ZERO + (mic > 100u ? 100 : mic)), false);
++			changed(sm);
++		}
++		return;
++	}
++	if (sm->hunt) {
++		explorer_hunt(sm, &st, now_ms);
++		return;
++	}
++	int drift = st.rssi_dbm - v->rssi_dbm;
++	if (st.rssi_dbm < 0 && (drift >= RADIO_RSSI_DEADBAND_DB || drift <= -RADIO_RSSI_DEADBAND_DB)) {
++		v->rssi_dbm = st.rssi_dbm;
++		changed(sm);
++	}
++}
++
++#if CONFIG_BCAST_FM
++static uint32_t explorer_hop_any(radio_sm_t *sm)
++{
++	const struct mc_scan *scan = &sm->monitor_session.scan;
++	const struct mc_cfg *c = &scan->cfg;
++	uint32_t n = (c->hi - c->lo) / c->step + 1u, at = (scan->hz - c->lo) / c->step;
++	switch (c->hop_flags & RADIO_HOP_ORDER) {
++	case RADIO_HOP_UP: at = (at + 1u) % n; break;
++	case RADIO_HOP_DOWN: at = (at + n - 1u) % n; break;
++	default: {
++		uint32_t r = sm->hop_rand;	// xorshift: never zero from a nonzero seed
++		r ^= r << 13; r ^= r >> 17; r ^= r << 5;
++		sm->hop_rand = r;
++		r %= n - 1u;			// anywhere but here
++		at = r >= at ? r + 1u : r;
++	}
++	}
++	return c->lo + at * c->step;
++}
++
++// Stations only: past the frequencies already found empty, so the gaps get shorter as it learns the band
++static uint32_t explorer_hop_next(radio_sm_t *sm)
++{
++	struct mc_scan *scan = &sm->monitor_session.scan;
++	const struct mc_cfg *c = &scan->cfg;
++	uint32_t n = (c->hi - c->lo) / c->step + 1u, hz = explorer_hop_any(sm);
++	if (!(c->hop_flags & RADIO_HOP_STATIONS) || n > 8u * sizeof sm->hop_weak)
++		return hz;
++	uint32_t at = (hz - c->lo) / c->step;
++	bool down = (c->hop_flags & RADIO_HOP_ORDER) == RADIO_HOP_DOWN;
++	for (uint32_t i = 0; i < n; ++i, at = down ? (at + n - 1u) % n : (at + 1u) % n)
++		if (!(sm->hop_weak[at / 8u] & (1u << (at % 8u))))
++			return c->lo + at * c->step;
++	memset(sm->hop_weak, 0, sizeof sm->hop_weak);	// none left: look again, content with less
++	if (scan->cfg.threshold > -95)
++		scan->cfg.threshold -= 10;
++	return hz;
++}
++
++static void explorer_hop(radio_sm_t *sm, uint32_t now_ms)
++{
++	struct mc_scan *scan = &sm->monitor_session.scan;
++	scan->hz = explorer_hop_next(sm);
++	++scan->tune_id;
++	sm->view.ch.rx_hz = sm->view.ch.tx_hz = scan->hz;
++	bcast_tune(sm);
++	sm->hop_since = now_ms;
++	sm->hop_ready = false;
++}
++
++static void explorer_hop_tick(radio_sm_t *sm, uint32_t now_ms)
++{
++	struct mc_scan *scan = &sm->monitor_session.scan;
++	if (!sm->view.bcast) {
++		(void)monitor_stop(sm, now_ms);
++		return;
++	}
++	radio_status_t st = { 0 };
++	bcast_status(sm, &st);
++	sm->monitor_clock = now_ms;
++	if (scan->state == MC_SETTLE)
++		scan->state = MC_LISTEN;
++	if (sm->view.bcast_fault || sm->view.bcast_khz == 0) {
++		if (now_ms - sm->hop_since >= RADIO_BCAST_SCAN_TUNE_MS)
++			explorer_hop(sm, now_ms);
++		return;
++	}
++	if (!sm->hop_ready) {
++		sm->hop_ready = true;
++		sm->hop_since = now_ms;
++		explorer_put(sm, scan->hz, st.rssi_dbm, st.rssi_dbm >= scan->cfg.threshold);
++		if ((scan->cfg.hop_flags & RADIO_HOP_STATIONS) && st.rssi_dbm < scan->cfg.threshold) {
++			uint32_t at = (scan->hz - scan->cfg.lo) / scan->cfg.step;
++			if (at < 8u * sizeof sm->hop_weak)
++				sm->hop_weak[at / 8u] |= (uint8_t)(1u << (at % 8u));
++			changed(sm);
++			explorer_hop(sm, now_ms);
++			return;
++		}
++		scan->peak = st.rssi_dbm;
++		if (sm->bcast_audio_out != 1)
++			monitor_audio(sm, true);
++		monitor_view_update(sm);
++	} else if (now_ms - sm->hop_since >= scan->cfg.hop_ms) {
++		explorer_hop(sm, now_ms);
++	}
++}
++#endif
+diff --git a/core/radio/monitor_cw.h b/core/radio/monitor_cw.h
+index 9a98414f8b9f124d40bb826a274d48a2501a8567..f155eea015ad646a7c07c53eb6cdef65abb37710 100644
+--- a/core/radio/monitor_cw.h
++++ b/core/radio/monitor_cw.h
+@@ -20,6 +20,11 @@ struct mc_cfg {
+     uint8_t list_count;
+     uint16_t probe_mask;
+     bool auto_resume, auto_digital, spectrum_only;
++    // Band sweep (explorer tools): spectrum_only over any range, not only around the current channel.
++    // hop_ms turns the sweep into a broadcast hopper.
++    bool band;
++    uint8_t hop_flags;
++    uint16_t hop_ms;
+     // Enumerated sweeps use list[]. Single-frequency AUTO uses the storage for its passive channel map.
+     union {
+         uint32_t list[MC_LIST_MAX];
+diff --git a/core/radio/radio.h b/core/radio/radio.h
+index 4f2e5cc1cb93300cd12debba8c3515afa60031a2..b81e68d96a90afa87dfbeaf302493475fe3c4331 100644
+--- a/core/radio/radio.h
++++ b/core/radio/radio.h
+@@ -465,7 +465,18 @@ typedef struct {
+ #include "radio/rf_capture_type.h"
+ 
+ enum { MONITOR_DMR_NO_CONTROL, MONITOR_DMR_CONTROL, MONITOR_DMR_TSCC };
+-enum { RADIO_MONITOR_STOP, RADIO_MONITOR_PAUSE, RADIO_MONITOR_RESUME, RADIO_MONITOR_SKIP, RADIO_MONITOR_SPECTRUM, RADIO_MONITOR_BAND_TOGGLE, RADIO_MONITOR_TO_VFO };
++enum { RADIO_MONITOR_STOP, RADIO_MONITOR_PAUSE, RADIO_MONITOR_RESUME, RADIO_MONITOR_SKIP, RADIO_MONITOR_SPECTRUM, RADIO_MONITOR_BAND_TOGGLE, RADIO_MONITOR_TO_VFO,
++	RADIO_MONITOR_LISTEN };	// band sweep: stop on a raster position (bits 8 up; 0xFFFF = where it is), speaker on
++// Explorer tools: how the broadcast hopper picks the next frequency
++enum { RADIO_HOP_RANDOM, RADIO_HOP_UP, RADIO_HOP_DOWN, RADIO_HOP_ORDER = 3, RADIO_HOP_STATIONS = 4 };
++// One measured frequency of a band sweep: spectrum_first + at * spectrum_step. open: it also opened the squelch
++#define RADIO_SWEEP_RING 32u
++#define RADIO_SWEEP_HERE 0xFFFFu
++// Signal hunter: stays on one frequency, ten levels a second. What the speaker does meanwhile
++enum { RADIO_HUNT_OFF, RADIO_HUNT_BEEPS, RADIO_HUNT_SPEAKER, RADIO_HUNT_SILENT,
++	RADIO_HUNT_MIC };		// silent, and the levels are the microphone's, 0-100 above RADIO_MIC_ZERO: nothing is sent
++#define RADIO_MIC_ZERO (-127)
++typedef struct { uint16_t at; int8_t dbm; bool open; } radio_sweep_t;
+ typedef struct {
+ 	uint32_t hz, tg;		// tg = UINT32_MAX when unavailable; private IDs are omitted
+ 	int16_t rssi_dbm;
+@@ -487,6 +498,10 @@ typedef struct {
+ 	bool spectrum_continuous, spectrum_only;
+ 	int16_t spectrum_peak_dbm;
+ 	uint8_t spectrum_peak_bin;
++	// Band sweep: measurements since sweep_base belong to this sweep, newest at sweep[(sweep_seq - 1) % RADIO_SWEEP_RING]
++	bool band, hopping;
++	uint32_t sweep_hz, sweep_seq, sweep_base;
++	radio_sweep_t sweep[RADIO_SWEEP_RING];
+ } radio_monitor_view_t;
+ #endif
+ 
+@@ -562,6 +577,7 @@ typedef struct {
+ 		int16_t rssi_dbm;
+ 		uint8_t wpm, tx_deny;
+ 		bool active, preview, evidence, refused, key_armed, rf_tx, rf_envelope;
++		bool daisy;	// Daisy borrows the receiver: listening, sending, or about to give the channel back
+ 	uint8_t data_rx; /* 0 Morse; 1..10 native receivers */
+ 		bool samples_live;
+ 		pc_sm_mail_t sstv_rows;
+@@ -754,6 +770,13 @@ bool radio_req_monitor_toggle(bool from_hold);	// FM latch, preserving a Monitor
+ #if CONFIG_MONITOR_SCAN
+ bool radio_req_monitor_scan_start(uint32_t lo_hz, uint32_t hi_hz, uint32_t step_hz, int16_t threshold_dbm, uint8_t filter);
+ bool radio_req_monitor_spectrum(uint32_t lo_hz, uint32_t hi_hz, uint32_t step_hz);
++// Receive-only sweep of lo..hi, at most RADIO_SWEEP_MAX steps. Signals at or above threshold that also open the
++// squelch are marked open. hop_ms > 0: hop through broadcast FM instead, RADIO_HOP_* in hop_flags
++#define RADIO_SWEEP_MAX 1023u
++bool radio_req_monitor_band(uint32_t lo_hz, uint32_t hi_hz, uint32_t step_hz, int16_t threshold_dbm,
++	uint16_t hop_ms, uint8_t hop_flags);
++void radio_req_monitor_listen(uint16_t at);
++void radio_req_monitor_hunt(uint16_t at, uint8_t sound);	// after radio_req_monitor_band; RADIO_HUNT_*
+ // Ordered, bounded list; a nonzero mask restricts protocol probes. Receive-only.
+ bool radio_req_monitor_scan_list(const uint32_t *hz, uint8_t count, uint16_t mask);
+ void radio_req_monitor_scan(uint8_t cmd);
+@@ -776,7 +799,12 @@ void radio_req_tone_scan(radio_tscan_cmd_t cmd);
+ enum {
+ 	CW_CONFIG, CW_RX_START, CW_RX_STOP, CW_PREVIEW_CQ, CW_PREVIEW_CALL, CW_PREVIEW_73,
+ 	CW_KEY_DOWN, CW_KEY_UP, CW_PREVIEW_TEXT, CW_CANCEL, CW_KEY_ARM,
+-	CW_SEND_CQ, CW_SEND_CALL, CW_SEND_73, CW_SEND_TEXT, CW_RX_RF_START, CW_RX_DTMF_START, CW_RX_RTTY_START, CW_RX_PSK_START, CW_RX_VIS_START, CW_RX_AUDIO_FFT_START, CW_RX_PAGING_ALPHA, CW_RX_PAGING_NUMERIC
++	CW_SEND_CQ, CW_SEND_CALL, CW_SEND_73, CW_SEND_TEXT, CW_RX_RF_START, CW_RX_DTMF_START, CW_RX_RTTY_START, CW_RX_PSK_START, CW_RX_VIS_START, CW_RX_AUDIO_FFT_START, CW_RX_PAGING_ALPHA, CW_RX_PAGING_NUMERIC,
++	CW_SEND_DAISY, CW_SEND_DAISY_ALL,	// WPM and pitch carry the frequency (daisy_arg)
++	CW_PLAY_DAISY, CW_PLAY_DAISY_ALL,
++	// Pictures (airpic.h): the first of four, + 2 * picture + sideways. Sending carries the frequency as Daisy does
++	CW_SEND_PICTURE, CW_PLAY_PICTURE = CW_SEND_PICTURE + 4,
++	CW_ACTIONS = CW_PLAY_PICTURE + 4	// how many: radio_req_cw drops anything from here on
+ };
+ void radio_req_cw(uint8_t action, uint8_t wpm, uint16_t pitch_hz);
+ bool radio_req_cw_text(const char *text, uint8_t len, uint8_t wpm, uint16_t pitch_hz);
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index d85bf94a9b082f788c039195219121d9cab20701..c71647b32e964bfd8910bc6a8074c3a9fd09b540 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -10516,6 +10516,8 @@ static void monitor_view_update(radio_sm_t *sm)
+ 	v->copy_snapped = v->freq_copy && sm->freq_copy.locked && sm->freq_copy.snapped;
+ 	v->copy_delta_hz = v->freq_copy && sm->freq_copy.locked ? sm->freq_copy.delta_hz : 0;
+ 	v->spectrum_only = s->owns_rx && scan->cfg.spectrum_only;
++	v->band = s->owns_rx && scan->cfg.band;
++	v->hopping = v->band && scan->cfg.hop_ms;
+ 	if (scan->peak > -160)
+ 		v->rssi_dbm = scan->peak;
+ 	changed(sm);
+@@ -10525,7 +10527,8 @@ static bool monitor_acquire(void *ctx)
+ {
+ 	radio_sm_t *sm = ctx;
+ #if CONFIG_CW
+-	if (sm->view.cw.active || sm->view.cw.preview || sm->view.cw.key_armed || sm->view.cw.rf_tx || sm->cw_audio_guard)
++	if (sm->view.cw.active || sm->view.cw.preview || sm->view.cw.key_armed || sm->view.cw.rf_tx ||
++	    sm->view.cw.daisy || sm->cw_audio_guard)
+ 		return false;
+ #endif
+ 	bool analog_rx=sm->monitor_spectrum_starting && sm->view.state==RS_RX &&
+@@ -10897,6 +10900,9 @@ static const struct mc_radio_ops monitor_ops = {
+ };
+ 
+ #include "radio/rf_capture_impl.inc"
++static bool monitor_stop(radio_sm_t *sm, uint32_t now_ms);
++static void monitor_close_audio(radio_sm_t *sm);
++#include "radio/explorer_sm.inc"
+ 
+ static void monitor_spectrum_start(radio_sm_t *sm, const struct mc_cfg *cfg, bool started)
+ {
+@@ -10909,6 +10915,12 @@ static void monitor_spectrum_start(radio_sm_t *sm, const struct mc_cfg *cfg, boo
+ 	memset(v->spectrum_row, 0, sizeof v->spectrum_row);
+ 	if (!started || cfg->auto_digital || cfg->list_count || !cfg->step || cfg->hi <= cfg->lo)
+ 		return;
++	if (cfg->band) {		// measured one by one (explorer_sm.inc), not in rows of 65
++		v->spectrum_first = cfg->lo;
++		v->spectrum_step = cfg->step;
++		v->spectrum_continuous = true;	// on to the next frequency after one reading, however strong
++		return;
++	}
+ 	uint32_t span = cfg->hi - cfg->lo;
+ 	if (span / cfg->step > 64u || span / cfg->step < 1u ||
+ 	    !rf_capture_reset(&sm->monitor_spectrum, cfg->lo, cfg->step))
+@@ -10927,7 +10939,10 @@ bool radio_sm_monitor_start(radio_sm_t *sm, const struct mc_cfg *requested, uint
+     bool rezoom=session->owns_rx;
+     if(rezoom && (!requested->spectrum_only || !session->scan.cfg.spectrum_only || session->restore_fault))
+         return false;
+-    if(requested->spectrum_only){
++    if(requested->band){
++        if(!explorer_cfg_ok(requested))return false;
++        if(rezoom)monitor_close_audio(sm);
++    }else if(requested->spectrum_only){
+         uint32_t lo=requested->lo,hi=requested->hi,step=requested->step;
+         uint32_t center=rezoom?sm->monitor_saved_ch.rx_hz:sm->view.ch.rx_hz;
+         if(requested->auto_digital || requested->list_count || requested->filter!=MC_ANALOG ||
+@@ -10968,6 +10983,7 @@ bool radio_sm_monitor_start(radio_sm_t *sm, const struct mc_cfg *requested, uint
+         mc_session_start(session,&cfg,now_ms,&monitor_ops,sm);
+     sm->monitor_spectrum_starting=false;
+ 	monitor_spectrum_start(sm, &cfg, action == MC_TUNE);
++	explorer_start(sm, &cfg, now_ms);
+ 	monitor_view_update(sm);
+ 	return action == MC_TUNE;
+ }
+@@ -11017,6 +11033,10 @@ static void monitor_next_scan_stop(radio_sm_t *sm, uint32_t now_ms)
+ 
+ static void monitor_command(radio_sm_t *sm, int32_t cmd, uint32_t now_ms)
+ {
++	if ((cmd & 0xFF) == RADIO_MONITOR_LISTEN) {
++		explorer_listen(sm, ((uint32_t)cmd >> 8) & 0xFFFFu, ((uint32_t)cmd >> 24) & 7u, now_ms);
++		return;
++	}
+ 	if (cmd == RADIO_MONITOR_SPECTRUM) {
+ 		struct mc_session *session = &sm->monitor_session;
+ 		radio_monitor_view_t *v = &sm->view.monitor_scan;
+@@ -11109,7 +11129,7 @@ static void monitor_listen_key(radio_sm_t *sm, bool down, uint32_t now_ms)
+ {
+ 	struct mc_session *s = &sm->monitor_session;
+ 	struct mc_scan *scan = &s->scan;
+-	if (s->restore_fault || scan->cfg.auto_digital || scan->cfg.filter == MC_FREQ_COPY)
++	if (s->restore_fault || scan->cfg.auto_digital || scan->cfg.filter == MC_FREQ_COPY || scan->cfg.band)
+ 		return;
+ 	bool listening = sm->view.monitor_scan.manual_audio;
+ 	if (down == listening)
+@@ -11378,8 +11398,18 @@ static void monitor_tick(radio_sm_t *sm, uint32_t now_ms)
+ {
+ 	struct mc_session *session = &sm->monitor_session;
+ 	struct mc_scan *scan = &session->scan;
++	if (scan->cfg.band && !session->restore_fault && sm->view.monitor_scan.manual_audio) {
++		explorer_meter(sm, now_ms);
++		return;
++	}
+ 	if (session->restore_fault || scan->state == MC_PAUSED || sm->view.monitor_scan.manual_audio)
+ 		return;
++#if CONFIG_BCAST_FM
++	if (scan->cfg.band && scan->cfg.hop_ms) {
++		explorer_hop_tick(sm, now_ms);
++		return;
++	}
++#endif
+ 	if (scan->cfg.filter == MC_FREQ_COPY) {
+ 		monitor_copy_tick(sm, now_ms);
+ 		return;
+@@ -11488,6 +11518,8 @@ static void monitor_tick(radio_sm_t *sm, uint32_t now_ms)
+ 		v->spectrum_peak_bin=sm->monitor_spectrum.row_peak_bin;
+ 		changed(sm);
+ 	}
++	if (session->owns_rx && scan->cfg.band && scan->state == MC_LISTEN)
++		explorer_sample(sm, &sample, &st);
+ 	if (scan->state == MC_VERIFY && sm->monitor_probe < MONITOR_PROBES &&
+ 	    now_ms - sm->monitor_probe_ms >= MONITOR_SETTLE_MS) {
+ 		sample.evidence = monitor_evidence(sm, &st, now_ms);
+@@ -11567,6 +11599,8 @@ static void monitor_tick(radio_sm_t *sm, uint32_t now_ms)
+ #include "radio/pc_aw_impl.inc"
+ #include "hal_baseband.h"
+ #include "radio/pc_paging_impl.inc"
++#include "radio/daisy.h"
++#include "radio/airpic.h"
+ 
+ static void cw_receive_stop(radio_sm_t *sm)
+ {
+@@ -11631,9 +11665,24 @@ static bool cw_tool_available(const radio_sm_t *sm)
+ 
+ static bool cw_tool_in_use(const radio_sm_t *sm)
+ {
+-	return sm->view.cw.active || sm->view.cw.preview || sm->view.cw.key_armed || sm->view.cw.rf_tx;
++	return sm->view.cw.active || sm->view.cw.preview || sm->view.cw.key_armed || sm->view.cw.rf_tx ||
++		sm->view.cw.daisy;
+ }
+ 
++#if CONFIG_MONITOR_SCAN
++// The channel comes back
++static void daisy_leave(radio_sm_t *sm, uint32_t now_ms)
++{
++	if (!sm->view.cw.daisy)
++		return;
++	sm->view.cw.daisy = false;
++	end_reception(sm, now_ms);
++	sm->monitor_clock = now_ms;
++	(void)monitor_restore(sm);
++	changed(sm);
++}
++#endif
++
+ static void cw_rf_stop(radio_sm_t *sm, uint32_t now_ms)
+ {
+ 	if (!sm->view.cw.rf_tx)
+@@ -11651,6 +11700,10 @@ static void cw_rf_stop(radio_sm_t *sm, uint32_t now_ms)
+ 	}
+ 	sm->view.cw.rf_tx = false;
+ 	sm->cw_rf_key = false;
++#if CONFIG_MONITOR_SCAN
++	sm->daisy_end = 0;
++	daisy_leave(sm, now_ms);
++#endif
+ 	changed(sm);
+ }
+ 
+@@ -11659,6 +11712,13 @@ static void cw_tool_stop(radio_sm_t *sm, uint32_t now_ms)
+ 	cw_rf_stop(sm, now_ms);
+ 	cw_receive_stop(sm);
+ 	beep_morse_cancel();
++#if CONFIG_MONITOR_SCAN
++	if (sm->daisy_end) {
++		sm->daisy_end = 0;
++		beep_custom_cancel();
++	}
++	daisy_leave(sm, now_ms);
++#endif
+ 	sm->view.cw.preview = false;
+ 	sm->view.cw.key_armed = false;
+ 	sm->view.cw.evidence = false;
+@@ -11693,7 +11753,7 @@ static void cw_tool_preview(radio_sm_t *sm, const char *text, uint8_t len)
+ 
+ void radio_sm_cw_text(radio_sm_t *sm, const char *text, uint8_t len, uint32_t control)
+ {
+-	if (sm->view.cw.rf_tx)
++	if (sm->view.cw.rf_tx || sm->view.cw.daisy)
+ 		return;
+ #if CONFIG_MONITOR_SCAN
+ 	if (sm->monitor_session.owns_rx)
+@@ -11710,14 +11770,25 @@ void radio_sm_cw_text(radio_sm_t *sm, const char *text, uint8_t len, uint32_t co
+ 
+ // F2A: use the existing FM tone generator, with silent carrier in gaps.
+ // This is not A1A and must never fall back to a live microphone.
+-static void cw_rf_begin(radio_sm_t *sm, const char *text, uint8_t len, uint32_t now_ms)
++#if CONFIG_MONITOR_SCAN
++// The picture alone, with the microphone muted from the first sample to the last
++static bool picture_tx(radio_sm_t *sm)
++{
++	airpic_start((sm->picture - 1u) / 2u, (sm->picture - 1u) & 1u);
++	sm->data_tx_mode = 3u;		// ends as those do: once the sound is over
++	return board.afsk->tx_pcm(airpic_read, 50u);
++}
++#endif
++
++static void cw_rf_begin_as(radio_sm_t *sm, const char *text, uint8_t len, bool picture, uint32_t now_ms)
+ {
+ 	uint8_t reason = tx_check(sm);
+ 	sm->view.cw.tx_deny = reason;
+ 	if (!cw_tool_available(sm) || sm->view.cw.preview || sm->cw_audio_guard || sm->power_off_req ||
+ 	    voice_streaming() || beep_morse_busy() || permit_busy() ||
+ 	    board.radio->tx_tone == NULL || board.radio->tx_tone_key == NULL ||
+-	    text == NULL || len == 0 || len > MORSE_TEXT_MAX || morse_units(text, len) == 0 ||
++	    (picture ? board.afsk == NULL || board.afsk->tx_pcm == NULL :
++	     text == NULL || len == 0 || len > MORSE_TEXT_MAX || morse_units(text, len) == 0) ||
+ 	    reason != TXDENY_NONE) {
+ 		sm->view.cw.refused = true;
+ 		changed(sm);
+@@ -11743,19 +11814,180 @@ static void cw_rf_begin(radio_sm_t *sm, const char *text, uint8_t len, uint32_t
+ 	const channel_t *ch = &sm->view.ch;
+ 	const subtone_t *access = sm->view.talkaround ? &ch->rx_tone : &ch->tx_tone;
+ 	if (!key_tx(sm, radio_tx_frequency(&sm->view), (radio_bw_t)ch->bw, sm->view.power, access) ||
+-	    !board.radio->tx_tone(sm->view.cw.pitch_hz) ||
+-	    !board.radio->tx_tone_key(false)) {
++#if CONFIG_MONITOR_SCAN
++	    (picture && !picture_tx(sm)) ||
++#endif
++	    (!picture && (!board.radio->tx_tone(sm->view.cw.pitch_hz) || !board.radio->tx_tone_key(false)))) {
+ 		cw_rf_stop(sm, now_ms);
+ 		sm->view.cw.tx_deny = board_refusal();
+ 		sm->view.cw.refused = true;
+ 		changed(sm);
+ 		return;
+ 	}
+-	morse_start(&sm->cw_rf, text, len, sm->view.cw.wpm, now_ms + 150u);
++	if (!picture)
++		morse_start(&sm->cw_rf, text, len, sm->view.cw.wpm, now_ms + 150u);
+ 	sm->view.cw.refused = false;
+ 	changed(sm);
+ }
+ 
++static void cw_rf_begin(radio_sm_t *sm, const char *text, uint8_t len, uint32_t now_ms)
++{
++	cw_rf_begin_as(sm, text, len, false, now_ms);
++}
++
++#if CONFIG_MONITOR_SCAN
++#define DAISY_WPM 18u
++#define DAISY_PITCH 700u
++static void daisy_refuse(radio_sm_t *sm, uint8_t why)
++{
++	sm->view.cw.tx_deny = why;
++	sm->view.cw.refused = true;
++	changed(sm);
++}
++
++// Daisy Bell on air, then the callsign in Morse: simplex FM on a frequency of its own in an amateur band. The channel
++// is put aside as the monitor session does it (same saved fields, never both at once) and comes back when the song ends
++static void daisy_send(radio_sm_t *sm, uint8_t end, uint32_t hz, uint32_t now_ms)
++{
++	char name[CODEPLUG_NAME_LEN + 1u];
++	codeplug_radio_name(name);
++	if (!daisy_band(hz) || (!sm->picture && !daisy_call(name))) {	// a picture is identified by voice, not by this
++		daisy_refuse(sm, daisy_band(hz) ? TXDENY_NO_CALLSIGN : TXDENY_BAND);
++		return;
++	}
++	if (sm->monitor_session.owns_rx || sm->view.cw.preview || voice_streaming() || beep_morse_busy())
++		return daisy_refuse(sm, TXDENY_NONE);
++	cw_receive_stop(sm);
++	sm->view.cw.key_armed = false;
++	if (!monitor_acquire(sm))
++		return daisy_refuse(sm, TXDENY_NONE);
++	bool freed = board.radio->monitor_rx_only(false);	// the session's transmit block is not wanted here
++	sm->view.cw.daisy = true;
++	sm->view.ch = (channel_t){ .rx_hz = hz, .tx_hz = hz, .bw = RADIO_BW_12K5, .mode = RADIO_MODE_FM, .no_beep = true };
++	activity(sm, now_ms);
++#if CONFIG_BATTERY_SAVE
++	if (sm->save_asleep && board.radio->rx_sleep != NULL)
++		board.radio->rx_sleep(false);
++	sm->save_on = sm->save_asleep = sm->view.rx_sleeping = false;
++#endif
++	if (!freed || !tune(sm, now_ms)) {
++		daisy_leave(sm, now_ms);
++		return daisy_refuse(sm, TXDENY_REFUSED);
++	}
++	sm->daisy_at = 0;
++	sm->daisy_end = end;
++	sm->daisy_next = now_ms + DAISY_LISTEN_MS;
++	changed(sm);
++}
++
++// Listened long enough: send, unless somebody is there
++static void daisy_listen_tick(radio_sm_t *sm, uint32_t now_ms)
++{
++	radio_status_t st = { 0 };
++	board.radio->status(&st);
++	uint8_t why = TXDENY_NONE, end = sm->daisy_end;
++	bool wait = (int32_t)(now_ms - sm->daisy_next) < 0;
++	if (sm->view.state == RS_RX || (!wait &&
++	    st.noise < radio_sm_squelch_open_below(sm->view.squelch ? sm->view.squelch : 1u)))
++		why = TXDENY_BUSY;
++	else if (wait)
++		return;
++	if (why == TXDENY_NONE) {
++		char name[CODEPLUG_NAME_LEN + 1u];
++		codeplug_radio_name(name);
++		cw_rf_begin_as(sm, name, (uint8_t)strlen(name), sm->picture != 0, now_ms);
++		if (sm->view.cw.rf_tx) {
++			sm->daisy_end = end;
++			sm->daisy_next = now_ms + 300u;		// receivers open first
++			return;
++		}
++		why = sm->view.cw.tx_deny;
++	}
++	sm->daisy_end = 0;
++	daisy_leave(sm, now_ms);
++	daisy_refuse(sm, why);
++}
++
++static void daisy_tx_tick(radio_sm_t *sm, uint32_t now_ms)
++{
++	if ((int32_t)(now_ms - sm->daisy_next) < 0)
++		return;
++	bool ok = true;
++	if (sm->cw_rf_key) {
++		ok = board.radio->tx_tone_key(false);
++		sm->cw_rf_key = false;
++		sm->daisy_next += DAISY_GAP_MS;
++		++sm->daisy_at;
++	} else if (sm->daisy_at < sm->daisy_end) {
++		const daisy_note_t *n = &daisy_notes[sm->daisy_at];
++		ok = board.radio->tx_tone(daisy_hz[n->pitch]) && board.radio->tx_tone_key(true);
++		sm->cw_rf_key = ok;
++		sm->daisy_next += n->beats * DAISY_BEAT_MS - DAISY_GAP_MS;
++	} else {				// the callsign: cw_tool_tick keys it from here
++		char name[CODEPLUG_NAME_LEN + 1u];
++		codeplug_radio_name(name);
++		sm->daisy_end = 0;
++		ok = board.radio->tx_tone(DAISY_PITCH) && board.radio->tx_tone_key(false);
++		morse_start(&sm->cw_rf, name, (uint8_t)strlen(name), DAISY_WPM, now_ms + 300u);
++	}
++	if (!ok) {
++		cw_rf_stop(sm, now_ms);
++		sm->view.cw.refused = true;
++		changed(sm);
++	}
++}
++
++// The same on the speaker only, on a channel of any mode that has nothing to say meanwhile
++static bool daisy_play_ok(const radio_sm_t *sm)
++{
++	return !sm->monitor_session.owns_rx && !sm->standby && !sm->hotspot && !BENCH_HELD(sm) && !sm->ptt && !sm->view.scan &&
++		!sm->view.bcast && sm->view.state == RS_IDLE && !voice_streaming();
++}
++
++static void daisy_play(radio_sm_t *sm, uint8_t end)
++{
++	if (!daisy_play_ok(sm)) {
++		sm->view.cw.refused = true;
++		return;
++	}
++	cw_receive_stop(sm);
++	sm->daisy_at = 0;
++	sm->daisy_end = end;
++	sm->view.cw.preview = true;
++}
++
++static void daisy_play_tick(radio_sm_t *sm)
++{
++#if CONFIG_BEEP && CONFIG_SIG_TONES
++	if (beep_busy())
++		return;
++	if (sm->picture && !sm->daisy_at) {
++		uint8_t loud = beep_level_now(sm);
++		sm->daisy_at = 1;
++		airpic_start((sm->picture - 1u) / 2u, (sm->picture - 1u) & 1u);
++		beep_play_source(airpic_read, loud ? loud : 40);
++		if (beep_busy())
++			return;
++	} else if (!sm->picture && sm->daisy_at < sm->daisy_end) {
++		beep_seg_t seg[BEEP_CUSTOM_MAX];
++		uint8_t n = 0;
++		for (; n + 2u <= BEEP_CUSTOM_MAX && sm->daisy_at < sm->daisy_end; ++sm->daisy_at) {
++			const daisy_note_t *d = &daisy_notes[sm->daisy_at];
++			seg[n++] = (beep_seg_t){ .hz = daisy_hz[d->pitch], .ms = (uint16_t)(d->beats * DAISY_BEAT_MS - DAISY_GAP_MS) };
++			seg[n++] = (beep_seg_t){ .hz = 0, .ms = DAISY_GAP_MS };
++		}
++		uint8_t level = beep_level_now(sm);
++		beep_play_custom(seg, n, level ? level : 40, false);
++		if (beep_busy())
++			return;
++	}
++#endif
++	sm->daisy_end = 0;
++	sm->view.cw.preview = false;
++	changed(sm);
++}
++#endif
++
+ static void data_tx_begin(radio_sm_t *sm, const char *text, uint8_t len, uint8_t mode, uint8_t preset, uint32_t now_ms)
+ {
+ 	static const uint16_t rt_baud[5]  = { 45u,   45u,   45u,   50u,   100u };
+@@ -11822,7 +12054,7 @@ static void data_tx_begin(radio_sm_t *sm, const char *text, uint8_t len, uint8_t
+ 
+ void radio_sm_cw_send_text(radio_sm_t *sm, const char *text, uint8_t len, uint32_t control, uint32_t now_ms)
+ {
+-	if (sm->view.cw.rf_tx)
++	if (sm->view.cw.rf_tx || sm->view.cw.daisy)
+ 		return;
+ 	uint16_t tag = (uint16_t)(control >> 16);
+ 	if (tag == 1u || tag == 2u) {
+@@ -11835,8 +12067,33 @@ void radio_sm_cw_send_text(radio_sm_t *sm, const char *text, uint8_t len, uint32
+ 
+ static void cw_tool_request(radio_sm_t *sm, uint32_t control, uint32_t now_ms)
+ {
+-	if (sm->view.cw.rf_tx && (uint8_t)control != CW_CANCEL)
++	if ((sm->view.cw.rf_tx || sm->view.cw.daisy) && (uint8_t)control != CW_CANCEL)
+ 		return;
++#if CONFIG_MONITOR_SCAN
++	if ((uint8_t)control == CW_SEND_DAISY || (uint8_t)control == CW_SEND_DAISY_ALL) {
++		sm->view.cw.refused = false;
++		sm->view.cw.tx_deny = TXDENY_NONE;
++		sm->picture = 0;
++		daisy_send(sm, (uint8_t)control == CW_SEND_DAISY ? DAISY_SHORT : DAISY_ALL, (control >> 8) * 100u, now_ms);
++		return;
++	}
++	if ((uint8_t)control >= CW_SEND_PICTURE && (uint8_t)control < CW_PLAY_PICTURE + 2u * AIRPIC_COUNT) {
++		_Static_assert(CW_PLAY_PICTURE - CW_SEND_PICTURE == 2 * AIRPIC_COUNT && CW_ACTIONS - CW_PLAY_PICTURE == 2 * AIRPIC_COUNT,
++			"two commands for each picture");
++		bool send = (uint8_t)control < CW_PLAY_PICTURE;
++		if (sm->view.cw.preview)	// it reads the one picture there is
++			return;
++		sm->view.cw.refused = false;
++		sm->view.cw.tx_deny = TXDENY_NONE;
++		sm->picture = (uint8_t)(1u + (uint8_t)control - (send ? CW_SEND_PICTURE : CW_PLAY_PICTURE));
++		if (send)
++			daisy_send(sm, 1, (control >> 8) * 100u, now_ms);
++		else
++			daisy_play(sm, 1);
++		changed(sm);
++		return;
++	}
++#endif
+ 	cw_tool_config(sm, control);
+ 	sm->view.cw.refused = false;
+ 	sm->view.cw.tx_deny = TXDENY_NONE;
+@@ -11945,6 +12202,16 @@ static void cw_tool_request(radio_sm_t *sm, uint32_t control, uint32_t now_ms)
+ 		beep_morse_cancel();
+ 		sm->view.cw.preview = false;
+ 		break;
++#if CONFIG_MONITOR_SCAN
++	case CW_PLAY_DAISY:
++		sm->picture = 0;
++		daisy_play(sm, DAISY_SHORT);
++		break;
++	case CW_PLAY_DAISY_ALL:
++		sm->picture = 0;
++		daisy_play(sm, DAISY_ALL);
++		break;
++#endif
+ 	case CW_SEND_CQ:
+ 		cw_rf_begin(sm, "CQ CQ", 5, now_ms);
+ 		break;
+@@ -12166,6 +12433,12 @@ static void cw_tool_tick(radio_sm_t *sm, uint32_t now_ms)
+ 				cw_rf_stop(sm, now_ms);
+ 			return;
+ 		}
++#if CONFIG_MONITOR_SCAN
++		if (sm->daisy_end) {
++			daisy_tx_tick(sm, now_ms);
++			return;
++		}
++#endif
+ 		bool key = morse_poll(&sm->cw_rf, now_ms);
+ 		if (key != sm->cw_rf_key) {
+ 			if (!board.radio->tx_tone_key(key)) {
+@@ -12180,12 +12453,28 @@ static void cw_tool_tick(radio_sm_t *sm, uint32_t now_ms)
+ 			cw_rf_stop(sm, now_ms);
+ 		return;
+ 	}
++#if CONFIG_MONITOR_SCAN
++	if (sm->view.cw.preview && sm->daisy_end) {
++		if (!daisy_play_ok(sm)) {
++			cw_tool_stop(sm, now_ms);
++			return;
++		}
++		daisy_play_tick(sm);
++		return;
++	}
++#endif
+ 	if (!cw_tool_available_for(sm, sm->cw_capture && sm->view.cw.data_rx == 7u,
+ 	                           sm->cw_capture && (sm->view.cw.data_rx == 7 || sm->view.cw.data_rx == 4 || sm->view.cw.data_rx == 1)) ||
+         (sm->view.cw.active && sm->cw_hz != sm->view.ch.rx_hz)) {
+ 		cw_tool_stop(sm, now_ms);
+ 		return;
+ 	}
++#if CONFIG_MONITOR_SCAN
++	if (sm->view.cw.daisy) {
++		daisy_listen_tick(sm, now_ms);
++		return;
++	}
++#endif
+ 	if (sm->view.cw.preview && !beep_morse_busy()) {
+ 		sm->view.cw.preview = false;
+ 		changed(sm);
+diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
+index f31759b56986d967e6ca11ab31ab15b5ce3e3e8e..fc8cd6001d832dbebd4f5dce9f0edc5f11e21035 100644
+--- a/core/radio/radio_sm.h
++++ b/core/radio/radio_sm.h
+@@ -357,6 +357,15 @@ typedef struct {
+ 	struct mc_session monitor_session;
+ 	freq_copy_t freq_copy;
+ 	rf_capture_t monitor_spectrum;
++	uint32_t hop_since, hop_rand;	// broadcast hopper: tuned or first heard at
++	uint32_t sweep_id;		// band sweep: the tuning measured last
++	uint8_t sweep_held;		// measurements not published yet
++	uint8_t hunt;			// Signal hunter: RADIO_HUNT_*
++	int16_t hunt_dbm;		// the strongest reading since hunt_since
++	bool hunt_open;
++	uint32_t hunt_since, hunt_beat, hunt_beats;
++	bool hop_ready;
++	uint8_t hop_weak[32];		// raster positions of the broadcast band without a station, skipped in its stations mode
+ 	channel_t monitor_saved_ch;
+ 	uint32_t monitor_probe_ms, monitor_clock;
+ 	uint32_t monitor_hold_clear_ms;
+@@ -718,6 +727,9 @@ typedef struct {
+ 	uint32_t cw_rf_start_ms;
+ 	bool cw_rf_key;
+ 	uint8_t data_tx_mode;
++	uint8_t daisy_at, daisy_end;	// the note, and where the song ends; daisy_end 0 = no song (daisy.h)
++	uint32_t daisy_next;
++	uint8_t picture;		// sent as Daisy is: 1 + 2 * picture + sideways; 0 = the song
+ 	uint8_t data_tx_buf[128];
+ 	uint32_t cw_hz;
+ 	bool cw_audio_guard;
+diff --git a/core/radio/radio_task.c b/core/radio/radio_task.c
+index 3ba9aef27aef3fbd181049f46b4d275b5d29cb21..29616c1abea987fe189482bfdab5a53da6ec121f 100644
+--- a/core/radio/radio_task.c
++++ b/core/radio/radio_task.c
+@@ -816,7 +816,7 @@ static int32_t cw_control(uint8_t action, uint8_t wpm, uint16_t pitch_hz)
+ 
+ void radio_req_cw(uint8_t action, uint8_t wpm, uint16_t pitch_hz)
+ {
+-	if (action != CW_PREVIEW_TEXT && action != CW_SEND_TEXT && action <= CW_RX_PAGING_NUMERIC)
++	if (action != CW_PREVIEW_TEXT && action != CW_SEND_TEXT && action < CW_ACTIONS)
+ 		post(RREQ_CW_TOOL, cw_control(action, wpm, pitch_hz), pdMS_TO_TICKS(50));
+ }
+ 
+@@ -889,6 +889,33 @@ bool radio_req_monitor_spectrum(uint32_t lo_hz,uint32_t hi_hz,uint32_t step_hz)
+        (hi_hz-lo_hz)/step_hz>64u || (((hi_hz-lo_hz)/step_hz)&1u))return false;
+     return monitor_start_request(lo_hz,hi_hz,step_hz,-90,MC_ANALOG,true);
+ }
++bool radio_req_monitor_band(uint32_t lo_hz, uint32_t hi_hz, uint32_t step_hz, int16_t threshold_dbm,
++	uint16_t hop_ms, uint8_t hop_flags)
++{
++	if (requests == NULL || step_hz < 6250u || hi_hz <= lo_hz || (hi_hz - lo_hz) % step_hz ||
++	    (hi_hz - lo_hz) / step_hz > RADIO_SWEEP_MAX || threshold_dbm < -150 || threshold_dbm > -30)
++		return false;
++	xSemaphoreTake(view_lock, portMAX_DELAY);
++	bool sent = false;
++	if (!monitor_start_pending) {
++		const radio_req_t req = { .type = RREQ_MONITOR_SPECTRUM_START };
++		pending_monitor = (struct mc_cfg){ .lo = lo_hz, .hi = hi_hz, .step = step_hz, .threshold = threshold_dbm,
++			.filter = MC_ANALOG, .spectrum_only = true, .band = true, .hop_ms = hop_ms,
++			.hop_flags = hop_flags };
++		sent = monitor_start_pending = send(&req, 0);
++	}
++	xSemaphoreGive(view_lock);
++	return sent;
++}
++void radio_req_monitor_listen(uint16_t at)
++{
++	post(RREQ_MONITOR_SCAN, RADIO_MONITOR_LISTEN | ((int32_t)at << 8), pdMS_TO_TICKS(50));
++}
++void radio_req_monitor_hunt(uint16_t at, uint8_t sound)
++{
++	_Static_assert(RADIO_HUNT_MIC <= 7, "three bits");
++	post(RREQ_MONITOR_SCAN, RADIO_MONITOR_LISTEN | ((int32_t)at << 8) | ((int32_t)(sound & 7u) << 24), pdMS_TO_TICKS(50));
++}
+ bool radio_req_monitor_scan_list(const uint32_t *hz, uint8_t count, uint16_t mask)
+ {
+ 	if (!requests || !view_lock || !hz || !count || count > MC_LIST_MAX)
+diff --git a/core/ui/explorer_ui.inc b/core/ui/explorer_ui.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..97d7c031a8afeaa980a119d6d81724d579d21603
+--- /dev/null
++++ b/core/ui/explorer_ui.inc
+@@ -0,0 +1,1490 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++/* Copyright (c) 2026 Tyrell */
++/* Explorer tools: Band waterfall, Night watch, Spirit box and Signal hunter. Those are receive only: the radio's monitor session blocks every
++ * transmitter while one runs and puts the user's channel back afterwards. Included by ui_menus.c.
++ * UI task only. */
++
++typedef struct {
++	const char *name;
++	uint32_t lo, hi, step;
++	uint8_t group;		// measured frequencies in one display column
++} ex_band_t;
++
++static const ex_band_t ex_bands[] = {
++	{ "2 m ham", 144000000, 146000000, 12500, 1 },
++	{ "70cm repeaters", 438000000, 440000000, 12500, 1 },
++	{ "PMR446", 446000000, 446200000, 6250, 1 },
++	{ "Airband", 118000000, 137000000, 25000, 4 },
++	{ "Marine VHF", 156000000, 162025000, 25000, 2 },
++	{ "LPD433", 433075000, 434775000, 12500, 1 },
++	{ "FM radio", 87500000, 108000000, 100000, 1 },
++	{ "CB 27 MHz", 26965000, 27405000, 10000, 1 },
++	{ "Balloons", 400000000, 406000000, 10000, 3 },
++};
++#define EX_BANDS (sizeof ex_bands / sizeof ex_bands[0])
++#define EX_FM (&ex_bands[6])
++#define EX_THRESHOLD (-110)
++
++static uint8_t ex_band;			// both sweeping tools open on the band used last
++static const ex_band_t *ex_on = ex_bands;	// what was asked of the radio last
++static uint32_t ex_seq;			// measurements taken from the radio's ring
++static enum { EX_NONE, EX_WATERFALL, EX_NIGHT, EX_SPIRIT, EX_HUNT } ex_open;
++
++/* The columns: the newest level of each in dBm, its slowly falling peak, and which of its frequencies was strongest;
++ * two lines for drawing (the UI task's stack has no room for them); then the finished sweeps. All of it in the Audio waterfall's history, as only one of the screens is open at a time */
++#define AUDIO_HIST_ROWS 128u
++static uint8_t audio_hist[AUDIO_HIST_ROWS][48], audio_next, audio_count;
++#define SW_COLS 208u
++#define SW_ROWS 128u
++#define SW_NONE (-128)			// not measured yet
++#define SW_SPACE (sizeof audio_hist - 5u * SW_COLS)
++#define sw_live ((int8_t *)audio_hist)
++#define sw_hold (sw_live + SW_COLS)
++#define sw_best ((uint8_t *)audio_hist + 2u * SW_COLS)
++#define sw_line(n) ((uint8_t *)audio_hist + (3u + (n)) * SW_COLS)
++#define sw_rows (sw_live + 5u * SW_COLS)
++static uint8_t sw_cols, sw_next, sw_count;
++static uint16_t sw_at;			// the frequency measured last
++static int16_t sw_floor;		// the band's noise in 1/16 dBm; 0 before the first sweep is through
++
++static void sw_reset(void)
++{
++	memset(sw_live, SW_NONE, 2u * SW_COLS);
++	memset(sw_best, 0, SW_COLS);
++	sw_cols = (uint8_t)((ex_on->hi - ex_on->lo) / ex_on->step / ex_on->group + 1u);
++	sw_next = sw_count = 0;
++	sw_at = 0;
++	sw_floor = 0;
++}
++
++static unsigned sw_capacity(void)
++{
++	unsigned n = SW_SPACE / sw_cols;
++	return n > SW_ROWS ? SW_ROWS : n;
++}
++
++// The noise: the mean of what is not clearly above the mean
++static int sw_noise(void)
++{
++	int limit = 0, mean = -120;
++	for (unsigned pass = 0; pass < 2u; ++pass) {
++		int sum = 0, n = 0;
++		for (unsigned i = 0; i < sw_cols; ++i)
++			if (sw_live[i] != SW_NONE && (!pass || sw_live[i] <= limit)) {
++				sum += sw_live[i];
++				++n;
++			}
++		if (n)
++			mean = sum / n;
++		limit = mean + 4;
++	}
++	return mean;
++}
++
++static int sw_floor_dbm(void) { return sw_floor ? sw_floor / 16 : sw_noise(); }
++
++static void sw_put(const radio_sweep_t *r)
++{
++	unsigned col = r->at / ex_on->group;
++	if (col >= sw_cols)
++		return;
++	if (r->at < sw_at) {		// a new sweep begins: the finished one becomes history
++		memcpy(sw_rows + (unsigned)sw_next * sw_cols, sw_live, sw_cols);
++		sw_next = (uint8_t)((sw_next + 1u) % sw_capacity());
++		if (sw_count < sw_capacity())
++			++sw_count;
++		int now = sw_noise() * 16;
++		sw_floor = (int16_t)(sw_floor ? sw_floor + (now - sw_floor) / 4 : now);
++	}
++	if (sw_live[col] == SW_NONE || col != sw_at / ex_on->group || r->at <= sw_at || r->dbm > sw_live[col]) {
++		sw_live[col] = r->dbm;
++		sw_best[col] = (uint8_t)(r->at % ex_on->group);
++	}
++	int fallen = sw_hold[col] - (r->at % ex_on->group ? 0 : 3);
++	sw_hold[col] = (int8_t)(fallen > r->dbm ? fallen : r->dbm);
++	sw_at = r->at;
++}
++
++static bool ex_running(void)
++{
++	return monitor_active() && ui_view()->monitor_scan.band && !ui_view()->monitor_scan.restore_fault;
++}
++
++static bool ex_sweep(uint8_t band)
++{
++	const ex_band_t *b = &ex_bands[band];
++	if (!board_in_band(b->lo, false) || !board_in_band(b->hi, false)) {
++		ui_toast("Turn on RX past bands");
++		return false;
++	}
++	if ((monitor_active() && !ex_running()) ||
++	    !radio_req_monitor_band(b->lo, b->hi, b->step, EX_THRESHOLD, 0, 0)) {
++		ui_toast("Radio busy: try again");
++		return false;
++	}
++	ex_band = band;
++	ex_on = b;
++	if (ex_open == EX_WATERFALL)
++		sw_reset();
++	return true;
++}
++
++static void ex_leave(void)
++{
++	ex_open = EX_NONE;
++	memset(audio_hist, 0, sizeof audio_hist);
++	audio_next = audio_count = 0;
++	if (monitor_active())
++		radio_req_monitor_scan(RADIO_MONITOR_STOP);
++}
++
++// "446.093", or every digit it needs ("446.09375")
++static void ex_text_freq(int x, int y, const font_t *f, uint32_t hz, color_t c)
++{
++	char t[16];
++	sbuf_t b;
++	sb_init(&b, t, sizeof t);
++	sb_freq(&b, hz);
++	gfx_text(f, x, y, t, c);
++}
++
++static void ex_text_right(int y, const font_t *f, const char *t, color_t c)
++{
++	gfx_text(f, gfx_width() - gfx_text_width(f, t) - 2, y, t, c);
++}
++
++static void ex_text_dbm(int y, const font_t *f, int dbm, color_t c)
++{
++	char t[16];
++	sbuf_t b;
++	if (dbm >= 0 || dbm <= SW_NONE)
++		return;
++	sb_init(&b, t, sizeof t);
++	sb_i32(&b, dbm);
++	sb_str(&b, " dBm");
++	ex_text_right(y, f, t, c);
++}
++
++/* Smooth color from few: the panel shows 16 colors at a time, so a level between two of them is drawn as a fine
++ * pattern of both (ordered dithering). level 0..255 over colors[0..n] */
++static const uint8_t ex_bayer[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
++static unsigned ex_shade(int x, int y, unsigned level, unsigned n)
++{
++	return (level * n + ex_bayer[y & 3][x & 3] * 16u + 8u) >> 8;
++}
++
++// 0 at the noise, 255 fifty dB above it
++static uint8_t ex_level(int dbm, int noise)
++{
++	int v = dbm == SW_NONE ? 0 : (dbm - noise + 5) * 255 / 55;
++	return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
++}
++
++// The level at a pixel, blended between the two measured columns next to it. pos: columns in 1/65536
++static unsigned ex_between(const uint8_t *line, unsigned cols, uint32_t pos, uint32_t step)
++{
++	unsigned at = pos >> 16, next = at + 1u < cols ? at + 1u : at, part = (pos >> 8) & 255u;
++	if (step > 65536u)		// more columns than pixels: a signal must not fall between them
++		return line[at] > line[next] ? line[at] : line[next];
++	return (line[at] * (256u - part) + line[next] * part) >> 8;
++}
++
++#define EX_LINE RGB565(220, 255, 255)	// on the dark plots, whatever the theme
++
++/* ---- Band waterfall ---- */
++static int16_t bw_mark = -1;		// the marked column; -1 follows the strongest signal
++static bool bw_full;
++#define EX_HEAT 8u
++static const color_t ex_heat[EX_HEAT + 1u] = { RGB565(0, 0, 24), RGB565(0, 16, 88), RGB565(0, 56, 176), RGB565(0, 144, 232),
++	RGB565(0, 216, 200), RGB565(104, 240, 64), RGB565(255, 216, 0), RGB565(255, 128, 0), RGB565(240, 24, 0) };
++
++static void bw_enter(void)
++{
++	bw_mark = -1;
++	bw_full = false;
++	ex_open = EX_WATERFALL;
++	sw_reset();
++	(void)ex_sweep(ex_band);
++}
++
++static unsigned bw_col(void)
++{
++	if (bw_mark >= 0 && bw_mark < sw_cols)
++		return (unsigned)bw_mark;
++	unsigned best = sw_cols / 2u;
++	for (unsigned i = 0; i < sw_cols; ++i)
++		if (sw_live[i] > sw_live[best])
++			best = i;
++	return best;
++}
++
++static uint16_t bw_at(unsigned col) { return (uint16_t)(col * ex_on->group + sw_best[col]); }
++
++// The next signal that stands out, in either direction and round the band's ends
++static bool bw_jump(int dir)
++{
++	int from = (int)bw_col(), noise = sw_floor_dbm();
++	for (int i = 1; i < sw_cols; ++i) {
++		int c = (from + dir * i + 2 * sw_cols) % sw_cols;
++		int left = c ? sw_live[c - 1] : SW_NONE, right = c + 1 < sw_cols ? sw_live[c + 1] : SW_NONE;
++		if (sw_live[c] >= noise + 12 && sw_live[c] >= left && sw_live[c] > right) {
++			bw_mark = (int16_t)c;
++			return true;
++		}
++	}
++	return false;
++}
++
++static bool bw_key(const input_event_t *ev)
++{
++	const radio_monitor_view_t *m = &ui_view()->monitor_scan;
++	bool move = ev->action == ACT_NAV_UP || ev->action == ACT_NAV_DOWN;
++	if (ev->gesture != GESTURE_PRESS && !(move && (ev->gesture == GESTURE_REPEAT || ev->gesture == GESTURE_LONG)))
++		return false;
++	if (ev->action >= ACT_DIGIT_1 && ev->action <= ACT_DIGIT_9) {
++		bw_mark = -1;
++		(void)ex_sweep((uint8_t)(ev->action - ACT_DIGIT_1));
++	} else if (ev->action == ACT_DIGIT_0) {
++		if (m->manual_audio && !ui_view()->bcast)
++			ui_push(SCR_SIGNAL_HUNTER, 1);	// go and find what is heard
++		else
++			bw_full = !bw_full;
++	} else if (move && ex_running()) {
++		int by = ev->gesture == GESTURE_PRESS ? 1 : 4;
++		bw_mark = (int16_t)(((int)bw_col() + (ev->action == ACT_NAV_UP ? by : -by) + sw_cols) % sw_cols);
++		if (m->manual_audio)
++			radio_req_monitor_listen(bw_at((unsigned)bw_mark));
++	} else if ((ev->action == ACT_NAV_LEFT || ev->action == ACT_NAV_RIGHT) && ex_running()) {
++		if (!bw_jump(ev->action == ACT_NAV_RIGHT ? 1 : -1))
++			ui_toast("No other signal");
++		else if (m->manual_audio)
++			radio_req_monitor_listen(bw_at((unsigned)bw_mark));
++	} else if (ev->action == ACT_SELECT) {
++		if (!ex_running()) {
++			(void)ex_sweep(ex_band);
++		} else if (m->manual_audio) {
++			bw_mark = -1;
++			radio_req_monitor_scan(RADIO_MONITOR_RESUME);
++		} else {
++			bw_mark = (int16_t)bw_col();
++			radio_req_monitor_listen(bw_at((unsigned)bw_mark));
++		}
++	} else {
++		return false;
++	}
++	ui_dirty();
++	return true;
++}
++
++// The spectrum: a bright line over a blue slope, the fading peaks above it
++static void bw_trace(int y, int h, int w, int noise)
++{
++	uint8_t *live = sw_line(0), *hold = sw_line(1);
++	int base = y + h - 1, last = base;
++	uint32_t step = w > 1 ? ((uint32_t)(sw_cols - 1u) << 16) / (uint32_t)(w - 1) : 0, pos = 0;
++	for (unsigned i = 0; i < sw_cols; ++i) {
++		live[i] = ex_level(sw_live[i], noise);
++		hold[i] = ex_level(sw_hold[i], noise);
++	}
++	for (int g = 1; g < 4; ++g)
++		gfx_hline(0, y + g * h / 4, w, ex_heat[1]);
++	for (int g = 1; g < 8; ++g)
++		gfx_vline(g * w / 8, y, h, ex_heat[1]);
++	for (int x = 0; x < w; ++x, pos += step) {
++		int top = base - (int)ex_between(live, sw_cols, pos, step) * (h - 3) / 255;
++		int peak = base - (int)ex_between(hold, sw_cols, pos, step) * (h - 3) / 255;
++		for (int py = top + 1; py < base; ++py)
++			gfx_pixel(x, py, ex_heat[1u + ex_shade(x, py, (unsigned)((base - py) * 255 / h), 2u)]);
++		if (peak < top - 1)
++			gfx_pixel(x, peak, ex_heat[4]);
++		int a = top < last ? top : last, b = top < last ? last : top;
++		gfx_vline(x, a, b - a + 1, EX_LINE);
++		last = top;
++	}
++	gfx_hline(0, base, w, ex_heat[3]);
++}
++
++// The waterfall: the sweep in progress on top, older ones below, blended both ways
++static void bw_water(int y, int h, int w, int noise)
++{
++	uint8_t *line = sw_line(0);
++	unsigned rows = sw_capacity(), tall = ((unsigned)h + rows - 1u) / rows;
++	uint32_t step = w > 1 ? ((uint32_t)(sw_cols - 1u) << 16) / (uint32_t)(w - 1) : 0;
++	if (tall < 2u)
++		tall = 2;
++	for (int py = 0; py < h; ++py) {
++		unsigned row = (unsigned)py / tall, part = (unsigned)py % tall;
++		if (row > sw_count)
++			break;
++		const int8_t *a = row ? sw_rows + (sw_next + rows - row) % rows * sw_cols : sw_live;
++		const int8_t *b = row < sw_count ? sw_rows + (sw_next + rows - row - 1u) % rows * sw_cols : a;
++		for (unsigned i = 0; i < sw_cols; ++i)
++			line[i] = (uint8_t)((ex_level(a[i], noise) * (tall - part) + ex_level(b[i], noise) * part) / tall);
++		uint32_t pos = 0;
++		unsigned run = 0;
++		int start = 0;
++		for (int x = 0; x <= w; ++x, pos += step) {
++			unsigned c = x < w ? ex_shade(x, y + py, ex_between(line, sw_cols, pos, step), EX_HEAT) : EX_HEAT + 1u;
++			if (c == run)
++				continue;
++			if (run && x > start)	// color 0 is the background already
++				gfx_hline(start, y + py, x - start, ex_heat[run]);
++			start = x;
++			run = c;
++		}
++	}
++}
++
++static void bw_draw(void)
++{
++	const radio_monitor_view_t *m = &ui_view()->monitor_scan;
++	const font_t *f = ui_layout.small, *tiny = ui_layout.tiny;
++	int w = gfx_width();
++	gfx_clear(ui_col.bg);
++	gfx_reserve_colors(ex_heat, EX_HEAT + 1u);
++	gfx_reserve_colors(&(const color_t){ EX_LINE }, 1);
++	int y = ui_draw_top(ui_view(), &ui_st, "Band waterfall", NULL) + 2;
++	gfx_text(f, 2, y, ex_bands[ex_band].name, ui_col.fg);
++	if (!ex_running()) {
++		gfx_text(f, 2, y + 2 * f->h, "Stopped. OK starts", ui_col.dim);
++	} else {
++		unsigned mark = bw_col();
++		ex_text_right(y, f, m->manual_audio ? "LISTENING" : "", ui_col.fg);
++		y += f->h + 1;
++		ex_text_freq(2, y, f, m->manual_audio ? m->sweep_hz : ex_on->lo + bw_at(mark) * ex_on->step, ui_col.fg);
++		ex_text_dbm(y, f, m->manual_audio ? m->rssi_dbm : sw_live[mark], ui_col.fg);
++		y += f->h + 2;
++		int bottom = ui_layout.hint_y - tiny->h - 2, h = bottom - y;
++		if (h >= 40 && w >= 65) {
++			int trace = bw_full ? 0 : h * 36 / 100, water = y + trace, noise = sw_floor_dbm();
++			int mx = (int)mark * (w - 1) / (sw_cols > 1u ? sw_cols - 1 : 1);
++			gfx_fill(0, y, w, h, ex_heat[0]);
++			if (trace)
++				bw_trace(y, trace, w, noise);
++			bw_water(water, bottom - water, w, noise);
++			for (int my = y + 5; my < bottom; my += 4)
++				gfx_fill(mx, my, 1, 2, EX_LINE);
++			for (int i = 0; i < 4; ++i)
++				gfx_hline(mx - 3 + i, y + i, 7 - 2 * i, EX_LINE);
++			if (!m->manual_audio) {	// where the sweep is now
++				int sx = (int)(sw_at / ex_on->group) * (w - 1) / (sw_cols > 1u ? sw_cols - 1 : 1);
++				gfx_fill(sx - 2, water - 1, 5, 2, EX_LINE);
++			}
++			ex_text_freq(1, bottom + 1, tiny, ex_on->lo, ui_col.dim);
++			char t[16];
++			sbuf_t b;
++			sb_init(&b, t, sizeof t);
++			sb_freq(&b, ex_on->hi);
++			ex_text_right(bottom + 1, tiny, t, ui_col.dim);
++		}
++	}
++	ui_draw_bottom(&ui_st, m->manual_audio ? "OK sweep  0 hunt it" : "OK listen  1-9 band");
++	ui_draw_banner(&ui_st);
++}
++
++static const ui_scr_def_t band_waterfall_screen = {
++	.name = "band-waterfall", .flags = SF_FIELD, .draw = bw_draw, .key = bw_key, .enter = bw_enter, .leave = ex_leave,
++};
++
++/* ---- Night watch ---- */
++#define NW_MAX 32u
++typedef struct {
++	uint32_t hz, first_ms, last_ms;
++	uint16_t count;			// separate transmissions, not samples
++	int8_t peak;
++} nw_entry_t;
++static nw_entry_t nw_log[NW_MAX];
++static uint8_t nw_count, nw_top;
++static uint32_t nw_run_ms, nw_tick_ms, nw_lost;
++static bool nw_clear_armed;
++
++static void nw_clear(void)
++{
++	nw_count = nw_top = 0;
++	nw_run_ms = nw_lost = 0;
++}
++
++// How long a frequency must have been quiet for the next hit to count as another transmission: two whole sweeps
++static uint32_t nw_gap_ms(void)
++{
++	const ex_band_t *b = &ex_bands[ex_band];
++	return 5000u + 2u * 60u * ((b->hi - b->lo) / b->step + 1u);
++}
++
++// A strong signal also opens the steps next to it. The sweep passes them one after another, so hits on touching steps
++// are held together and only the strongest is logged
++static struct { uint32_t hz, last_hz, ms; int16_t dbm; } nw_held;
++
++static void nw_commit(void)
++{
++	if (!nw_held.hz)
++		return;
++	uint32_t now = nw_held.ms;
++	int8_t level = (int8_t)(nw_held.dbm < -127 ? -127 : nw_held.dbm > 0 ? 0 : nw_held.dbm);
++	nw_entry_t *e = NULL, *least = NULL;
++	for (unsigned i = 0; i < nw_count && !e; ++i) {
++		nw_entry_t *n = &nw_log[i];
++		if (n->hz == nw_held.hz)
++			e = n;
++		else if (!least || n->count < least->count ||
++			 (n->count == least->count && now - n->last_ms > now - least->last_ms))
++			least = n;
++	}
++	if (!e) {
++		if (nw_count < NW_MAX) {
++			e = &nw_log[nw_count++];
++		} else {			// full: the least used frequency makes room
++			e = least;
++			++nw_lost;
++		}
++		*e = (nw_entry_t){ .hz = nw_held.hz, .first_ms = now, .last_ms = now, .count = 1, .peak = level };
++	} else {
++		if (now - e->last_ms > nw_gap_ms() && e->count < UINT16_MAX)
++			++e->count;
++		e->last_ms = now;
++		if (level > e->peak)
++			e->peak = level;
++	}
++	nw_held.hz = 0;
++	ui_dirty();
++}
++
++static void nw_hit(uint32_t hz, int16_t dbm, uint32_t now)
++{
++	if (nw_held.hz && now - nw_held.ms < 1000u && hz > nw_held.last_hz &&
++	    hz - nw_held.last_hz <= ex_bands[ex_band].step) {
++		if (dbm > nw_held.dbm) {
++			nw_held.hz = hz;
++			nw_held.dbm = dbm;
++		}
++	} else {
++		nw_commit();
++		nw_held.hz = hz;
++		nw_held.dbm = dbm;
++	}
++	nw_held.last_hz = hz;
++	nw_held.ms = now;
++}
++
++static void nw_tick(const radio_monitor_view_t *m, uint32_t now_ms)
++{
++	uint32_t elapsed = now_ms - nw_tick_ms;
++	nw_tick_ms = now_ms;
++	if (nw_held.hz && now_ms - nw_held.ms >= 1000u)
++		nw_commit();
++	if (ex_open == EX_NIGHT && m->band && m->state != MC_OFF && m->state != MC_PAUSED)
++		nw_run_ms += elapsed;
++}
++
++static void nw_enter(void)
++{
++	ex_open = EX_NIGHT;
++	nw_clear_armed = false;
++	nw_top = 0;
++	if (!nw_count)
++		nw_clear();
++	(void)ex_sweep(ex_band);
++}
++
++static void nw_leave(void)
++{
++	nw_commit();
++	ex_leave();
++}
++
++static bool nw_key(const input_event_t *ev)
++{
++	bool move = ev->action == ACT_NAV_UP || ev->action == ACT_NAV_DOWN;
++	if (ev->gesture != GESTURE_PRESS && !(move && ev->gesture == GESTURE_REPEAT))
++		return false;
++	bool armed = nw_clear_armed;
++	nw_clear_armed = false;
++	if (ev->action >= ACT_DIGIT_1 && ev->action <= ACT_DIGIT_9) {
++		nw_commit();
++		(void)ex_sweep((uint8_t)(ev->action - ACT_DIGIT_1));	// the log keeps what it has
++	} else if (ev->action == ACT_DIGIT_0) {
++		if (armed) {
++			nw_clear();
++			ui_toast("Log cleared");
++		} else if (nw_count) {
++			nw_clear_armed = true;
++			ui_toast("0 again clears the log");
++		}
++	} else if (ev->action == ACT_NAV_UP) {
++		if (nw_top)
++			--nw_top;
++	} else if (ev->action == ACT_NAV_DOWN) {
++		if (nw_top + 1u < nw_count)
++			++nw_top;
++	} else if (ev->action == ACT_SELECT) {
++		if (!ex_running())
++			(void)ex_sweep(ex_band);
++		else
++			radio_req_monitor_scan(ui_view()->monitor_scan.state == MC_PAUSED ? RADIO_MONITOR_RESUME :
++				RADIO_MONITOR_PAUSE);
++	} else {
++		return false;
++	}
++	ui_dirty();
++	return true;
++}
++
++// The clock time of a past moment, or how long ago while the radio has no clock
++static void nw_time(sbuf_t *b, uint32_t ms)
++{
++	uint32_t ago = (ui_st.now_ms - ms) / 60000u;
++#if CONFIG_RTC
++	if (ui_st.clock_minute >= 0) {
++		uint32_t at = ((uint32_t)ui_st.clock_minute + 1440u - ago % 1440u) % 1440u;
++		sb_u32(b, at / 60u, 2);
++		sb_chr(b, ':');
++		sb_u32(b, at % 60u, 2);
++		return;
++	}
++#endif
++	if (ago >= 60u) {
++		sb_u32(b, ago / 60u, 1);
++		sb_chr(b, 'h');
++	}
++	sb_u32(b, ago % 60u, ago >= 60u ? 2 : 1);
++	sb_str(b, "m ago");
++}
++
++static void nw_draw(void)
++{
++	const radio_monitor_view_t *m = &ui_view()->monitor_scan;
++	const font_t *f = ui_layout.small, *tiny = ui_layout.tiny;
++	char t[40];
++	sbuf_t b;
++	gfx_clear(ui_col.bg);
++	int y = ui_draw_top(ui_view(), &ui_st, "Night watch", NULL) + 2;
++	gfx_text(f, 2, y, ex_bands[ex_band].name, ui_col.fg);
++	sb_init(&b, t, sizeof t);
++	uint32_t min = nw_run_ms / 60000u;
++	sb_str(&b, !ex_running() ? "Stopped " : m->state == MC_PAUSED ? "Paused " : "On ");
++	sb_u32(&b, min / 60u, 1);
++	sb_chr(&b, 'h');
++	sb_u32(&b, min % 60u, 2);
++	ex_text_right(y, f, t, ui_col.dim);
++	y += f->h + 1;
++	int w = gfx_width();
++	gfx_hline(0, y, w, ui_col.line);
++	if (ex_running() && m->sweep_hz >= ex_on->lo)
++		gfx_fill((int)((m->sweep_hz - ex_on->lo) / 1000u) * (w - 6) / (int)((ex_on->hi - ex_on->lo) / 1000u), y, 6, 2, ui_col.fg);
++	y += 4;
++	int bottom = ui_layout.hint_y - tiny->h - 2, pitch = f->h + tiny->h + 4;
++	if (!nw_count) {
++		gfx_text(f, 2, y + 4, ex_running() ? "Nothing heard yet" : "OK starts", ui_col.dim);
++	}
++	// Most active first; among equals the one heard last
++	uint8_t order[NW_MAX];
++	for (uint8_t i = 0; i < nw_count; ++i) {
++		uint8_t at = i;
++		const nw_entry_t *e = &nw_log[i];
++		for (; at; --at) {
++			const nw_entry_t *o = &nw_log[order[at - 1u]];
++			if (o->count > e->count || (o->count == e->count &&
++			    ui_st.now_ms - o->last_ms <= ui_st.now_ms - e->last_ms))
++				break;
++			order[at] = order[at - 1u];
++		}
++		order[at] = i;
++	}
++	if (nw_top >= nw_count)
++		nw_top = nw_count ? (uint8_t)(nw_count - 1u) : 0;
++	for (unsigned i = nw_top; i < nw_count && y + pitch <= bottom; ++i, y += pitch) {
++		const nw_entry_t *e = &nw_log[order[i]];
++		ex_text_freq(2, y, f, e->hz, ui_col.fg);
++		sb_init(&b, t, sizeof t);
++		sb_u32(&b, e->count, 1);
++		sb_chr(&b, 'x');
++		ex_text_right(y, f, t, ui_col.fg);
++		sb_init(&b, t, sizeof t);
++		nw_time(&b, e->first_ms);
++		if (e->last_ms - e->first_ms >= 60000u) {
++			sb_str(&b, " - ");
++			nw_time(&b, e->last_ms);
++		}
++		gfx_text(tiny, 2, y + f->h, t, ui_col.dim);
++		sb_init(&b, t, sizeof t);
++		sb_i32(&b, e->peak);
++		sb_str(&b, " dBm");
++		ex_text_right(y + f->h, tiny, t, ui_col.dim);
++	}
++	sb_init(&b, t, sizeof t);
++	sb_u32(&b, nw_count, 1);
++	sb_str(&b, nw_count == 1u ? " frequency" : " frequencies");
++	if (nw_lost) {
++		sb_str(&b, ", ");
++		sb_u32(&b, nw_lost, 1);
++		sb_str(&b, " dropped");
++	}
++	gfx_text(tiny, 2, bottom + 1, t, ui_col.dim);
++	if (nw_count && !nw_lost)
++		ex_text_right(bottom + 1, tiny, "0 clear", ui_col.dim);
++	ui_draw_bottom(&ui_st, !ex_running() ? "OK start  1-9 band" : m->state == MC_PAUSED ? "OK go on  1-9 band" :
++		"OK pause  1-9 band");
++	ui_draw_banner(&ui_st);
++}
++
++static const ui_scr_def_t night_watch_screen = {
++	.name = "night-watch", .flags = SF_FIELD, .draw = nw_draw, .key = nw_key, .enter = nw_enter, .leave = nw_leave,
++};
++
++/* ---- Spirit box ---- */
++// The receiver is mute for a moment after each tuning: anything shorter is mostly silence on a real radio
++static const uint16_t sp_speeds[] = { 300, 500, 700, 1000, 1500, 2000 };
++static uint8_t sp_speed = 2, sp_flags = RADIO_HOP_RANDOM | RADIO_HOP_STATIONS;
++#define SP_GREEN RGB565(120, 255, 176)
++// What the waterfall shows, a pair for each row: where in the band and how bright. In the memory of the other
++// waterfall's finished sweeps
++#define SP_ROWS 160u
++#define SP_ROW_MS 60u
++#define sp_fall ((uint8_t (*)[2])(void *)sw_rows)
++#define SP_STALE_MS 300u		// levels still under way from before a change
++
++// The talk: a question out loud with the speaker off, a sweep, then the station it stopped on and a word.
++// For fun: the word is drawn by lot from the levels received
++static enum { SP_SWEEP, SP_ASK, SP_SEEK, SP_REPLY } sp_talk;
++static uint32_t sp_now, sp_since, sp_loud, sp_row_ms, sp_row_no, sp_lot = 0x9E3779B9u;
++static uint16_t sp_at, sp_found;	// the frequency heard last, and the station to answer from
++static uint8_t sp_word, sp_mic, sp_quiet;	// sp_quiet: the room's own level
++static bool sp_spoke;
++
++static const char sp_words[][13] = {
++	"YES", "NO", "MAYBE", "NOT YET", "SOON", "NEVER", "ALWAYS", "ASK AGAIN", "I AM HERE", "WHO ARE YOU", "LISTEN", "WAIT",
++	"COLD", "I REMEMBER", "HELLO", "FRIEND", "BEHIND YOU", "LOOK UP", "TOO LATE", "COME BACK", "IT IS DARK", "I HEAR YOU",
++	"FOLLOW", "STAY", "LEAVE", "TONIGHT", "THE WATER", "THE DOOR", "UPSTAIRS", "OUTSIDE", "OLD HOUSE", "MOTHER", "BROTHER",
++	"LONG AGO", "WINTER", "MIDNIGHT", "THREE OF US", "ALONE", "NOT ALONE", "I SEE YOU", "TURN AROUND", "HOME", "LIGHT",
++	"SILENCE", "MY NAME", "FORGOTTEN", "WE KNOW", "THE RADIO",
++};
++#define SP_WORDS (sizeof sp_words / sizeof sp_words[0])
++
++static void sp_stage(uint8_t talk)
++{
++	sp_talk = talk;
++	sp_since = sp_now;
++	ui_dirty();
++}
++
++static bool sp_start(void)
++{
++	const ex_band_t *b = EX_FM;
++	if ((monitor_active() && !ex_running()) ||
++	    !radio_req_monitor_band(b->lo, b->hi, b->step, -65, sp_speeds[sp_speed], sp_flags)) {
++		ui_toast("Radio busy: try again");
++		return false;
++	}
++	sp_stage(SP_SWEEP);
++	return true;
++}
++
++static void sp_enter(void)
++{
++	ex_open = EX_SPIRIT;
++	ex_on = EX_FM;
++	sw_reset();
++	sp_row_ms = sp_now;
++	(void)sp_start();
++}
++
++static void sp_put(const radio_sweep_t *r)
++{
++	bool fresh = sp_now - sp_since >= SP_STALE_MS;
++	if (r->at >= sw_cols)
++		return;
++	if (sp_talk == SP_ASK) {
++		if (!fresh)
++			return;
++		sp_mic = (uint8_t)(r->dbm - RADIO_MIC_ZERO);
++		if (sp_mic < sp_quiet)
++			sp_quiet = sp_mic;
++		if (sp_mic >= sp_quiet + 12u) {
++			sp_spoke = true;
++			sp_loud = sp_now;
++		}
++		sp_lot = (sp_lot ^ sp_mic) * 16777619u;
++		return;
++	}
++	if (sp_talk == SP_SEEK && !fresh)
++		return;
++	sp_lot = (sp_lot ^ (uint8_t)r->dbm ^ ((uint32_t)r->at << 8)) * 16777619u;
++	sw_live[r->at] = r->dbm;
++	sp_at = r->at;
++	sw_count = 1;
++	if (r->open)
++		sp_found = r->at;
++}
++
++static void sp_ask(void)
++{
++	sp_mic = 0;
++	sp_quiet = 255;
++	sp_spoke = false;
++	radio_req_monitor_hunt(RADIO_SWEEP_HERE, RADIO_HUNT_MIC);
++	sp_stage(SP_ASK);
++}
++
++static void sp_seek(void)
++{
++	sp_found = RADIO_SWEEP_HERE;
++	radio_req_monitor_scan(RADIO_MONITOR_RESUME);
++	sp_stage(SP_SEEK);
++}
++
++static void sp_tick(uint32_t now_ms)
++{
++	if (ex_open != EX_SPIRIT)
++		return;
++	sp_now = now_ms;
++	uint32_t gone = now_ms - sp_since;
++	if (sp_talk != SP_SWEEP && gone > 1000u && !ex_running())
++		sp_stage(SP_SWEEP);
++	else if (sp_talk == SP_ASK && (sp_spoke ? now_ms - sp_loud > 1400u || gone > 15000u : gone > 7000u))
++		sp_seek();
++	else if (sp_talk == SP_SEEK && (gone > 7000u || (gone > 2500u && sp_found != RADIO_SWEEP_HERE))) {
++		sp_lot = (sp_lot ^ now_ms) * 16777619u;
++		uint8_t next = (uint8_t)((sp_lot >> 16) % (SP_WORDS - 1u));	// never the same twice in a row
++		sp_word = next >= sp_word ? (uint8_t)(next + 1u) : next;
++		if (sp_found != RADIO_SWEEP_HERE)
++			sp_at = sp_found;
++		radio_req_monitor_listen(sp_found);
++		sp_stage(SP_REPLY);
++	} else if (sp_talk == SP_REPLY && gone > 8000u) {
++		radio_req_monitor_scan(RADIO_MONITOR_RESUME);
++		sp_stage(SP_SWEEP);
++	}
++	if (now_ms - sp_row_ms < SP_ROW_MS)
++		return;
++	sp_row_ms = now_ms;
++	uint8_t *row = sp_fall[++sp_row_no % SP_ROWS];
++	int level = !ex_running() || !sw_count ? 0 : sw_live[sp_at] < -100 ? 20 : (sw_live[sp_at] + 105) * 4;
++	row[0] = (uint8_t)sp_at;
++	if (sp_talk == SP_ASK) {		// the voice, in the middle
++		level = sp_mic > sp_quiet ? (sp_mic - sp_quiet) * 6 : 0;
++		row[0] = (uint8_t)(sw_cols / 2u);
++	}
++	row[1] = (uint8_t)(level > 255 ? 255 : level);
++	if (ui_frame()->scr == SCR_SPIRIT_BOX)
++		ui_dirty();
++}
++
++static bool sp_key(const input_event_t *ev)
++{
++	if (ev->gesture != GESTURE_PRESS)
++		return false;
++	bool run = ex_running();
++	if (ev->action == ACT_NAV_UP) {
++		if (sp_speed)
++			--sp_speed;
++	} else if (ev->action == ACT_NAV_DOWN) {
++		if (sp_speed + 1u < sizeof sp_speeds / sizeof sp_speeds[0])
++			++sp_speed;
++	} else if (ev->action == ACT_DIGIT_1) {
++		uint8_t next = (uint8_t)(((sp_flags & RADIO_HOP_ORDER) + 1u) % 3u);
++		sp_flags = (uint8_t)((sp_flags & ~RADIO_HOP_ORDER) | next);
++	} else if (ev->action == ACT_DIGIT_2) {
++		sp_flags ^= RADIO_HOP_STATIONS;
++	} else if (ev->action == ACT_DIGIT_3 && run) {
++		bool held = sp_talk == SP_REPLY || (sp_talk == SP_SWEEP && ui_view()->monitor_scan.manual_audio);
++		if (held)
++			radio_req_monitor_scan(RADIO_MONITOR_RESUME);
++		else
++			radio_req_monitor_listen(RADIO_SWEEP_HERE);
++		sp_stage(SP_SWEEP);
++		return true;
++	} else if (ev->action == ACT_SELECT && run) {
++		if (sp_talk == SP_ASK)
++			sp_seek();		// asked: no need to wait for the silence
++		else if (sp_talk != SP_SEEK)
++			sp_ask();
++		return true;
++	} else if (ev->action != ACT_SELECT) {
++		return false;
++	}
++	(void)sp_start();
++	return true;
++}
++
++static void sp_row(int y, const char *key, const char *label, const char *value)
++{
++	const font_t *f = ui_layout.tiny;
++	gfx_text(f, 2, y, key, ui_col.dim);
++	gfx_text(f, 2 + gfx_text_width(f, "OK "), y, label, ui_col.dim);
++	ex_text_right(y, f, value, ui_col.fg);
++}
++
++static unsigned sp_hash(uint32_t x, uint32_t y)
++{
++	uint32_t r = x * 374761393u + y * 668265263u;
++	return ((r ^ (r >> 13)) * 1274126177u) >> 24;
++}
++
++// The level at a pixel: the receiver's grain, the stations found so far as faint lines, and what plays as a bright one
++static unsigned sp_light(int x, uint32_t row, int mid, unsigned glow, unsigned band)
++{
++	int far = x > mid ? x - mid : mid - x;
++	unsigned v = 8u + (sp_hash((uint32_t)x >> 1, row) % 20u + sp_hash((uint32_t)x, row) % 14u) / 2u + band * 45u / 255u;
++	if (far < 28)
++		v += glow * 80u / 255u * (unsigned)((28 - far) * (28 - far)) / 784u;
++	if (far < 6)
++		v += glow * 150u / 255u * (unsigned)(36 - far * far) / 36u;
++	return v > 255u ? 255u : v;
++}
++
++// The band's levels on top, and below them what was heard, falling
++__attribute__((noinline)) static void sp_water(int y, int h, int w)
++{
++	uint8_t *line = sw_line(0);
++	int trace = h * 30 / 100, base = y + trace - 1, last = base;
++	uint32_t step = w > 1 ? ((uint32_t)(sw_cols - 1u) << 16) / (uint32_t)(w - 1) : 0, pos = 0;
++	for (unsigned i = 0; i < sw_cols; ++i) {
++		int v = sw_live[i] == SW_NONE ? 0 : (sw_live[i] + 105) * 4;
++		line[i] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
++	}
++	for (int g = 1; g < 8; ++g)
++		gfx_vline(g * w / 8, y, trace, ex_heat[1]);
++	for (int x = 0; x < w; ++x, pos += step) {
++		unsigned v = 6u + sp_hash((uint32_t)x, sp_row_no) % 12u + ex_between(line, sw_cols, pos, step) * 235u / 255u;
++		int top = base - (int)v * (trace - 3) / 255;
++		for (int py = top + 1; py < base; ++py)
++			gfx_pixel(x, py, ex_heat[1u + ex_shade(x, py, (unsigned)((base - py) * 255 / trace), 6u)]);
++		int a = top < last ? top : last, b = top < last ? last : top;
++		gfx_vline(x, a, b - a + 1, EX_LINE);
++		last = top;
++	}
++	for (int py = trace; py < h && (unsigned)(py - trace) < SP_ROWS; ++py) {
++		uint32_t age = (uint32_t)(py - trace), row = sp_row_no - age;
++		const uint8_t *was = sp_fall[row % SP_ROWS];
++		bool known = age < sp_row_no;
++		int mid = (int)was[0] * (w - 1) / (sw_cols - 1), start = 0;
++		unsigned run = 0, glow = known ? was[1] : 0, soft = 1;
++		for (; soft < 5u; ++soft) {	// each one swells and dies away instead of starting at once
++			bool newer = soft <= age && sp_fall[(row + soft) % SP_ROWS][0] != was[0];
++			if (newer || row <= soft || sp_fall[(row - soft) % SP_ROWS][0] != was[0])
++				break;
++		}
++		glow = glow * (soft * 40u + 35u + sp_hash(row, 7u) % 21u) / 255u;	// 255 at most
++		pos = 0;
++		for (int x = 0; x <= w; ++x, pos += step) {
++			unsigned c = x < w ? ex_shade(x, y + py, sp_light(x, row, mid, glow, ex_between(line, sw_cols, pos, step)),
++				EX_HEAT) : EX_HEAT + 1u;
++			if (c == run)
++				continue;
++			if (run && x > start)
++				gfx_hline(start, y + py, x - start, ex_heat[run]);
++			start = x;
++			run = c;
++		}
++	}
++}
++
++// Readable on the waterfall: a dark edge round each letter
++static void sp_text(const font_t *f, int y, int w, const char *t, color_t c)
++{
++	int x = (w - gfx_text_width(f, t)) / 2;
++	for (int i = 0; i < 9; ++i)
++		if (i != 4)
++			gfx_text(f, x + i % 3 - 1, y + i / 3 - 1, t, ex_heat[0]);
++	gfx_text(f, x, y, t, c);
++}
++
++// The word comes letter by letter, each one unsettled at first
++static void sp_say(int y, int w)
++{
++	char t[sizeof sp_words[0]];
++	const char *word = sp_words[sp_word];
++	uint32_t gone = sp_now - sp_since;
++	unsigned i = 0, there = gone > 900u ? (gone - 900u) / 170u : 0;
++	for (; word[i] && i < there + 2u; ++i)
++		t[i] = word[i] == ' ' || i < there ? word[i] : (char)('A' + sp_hash(i, sp_now / 90u) % 26u);
++	t[i] = 0;
++	if (gone < 900u)
++		return;
++	const font_t *f = gfx_text_width(ui_layout.large, word) < w - 4 ? ui_layout.large : ui_layout.small;
++	sp_text(f, y, w, t, SP_GREEN);
++}
++
++static void sp_draw(void)
++{
++	const radio_monitor_view_t *m = &ui_view()->monitor_scan;
++	const font_t *f = ui_layout.small, *big = ui_layout.large, *tiny = ui_layout.tiny;
++	char t[24];
++	sbuf_t b;
++	int w = gfx_width();
++	gfx_clear(ui_col.bg);
++	gfx_reserve_colors(ex_heat, EX_HEAT + 1u);
++	gfx_reserve_colors((const color_t[]){ EX_LINE, SP_GREEN }, 2);
++	int y = ui_draw_top(ui_view(), &ui_st, "Spirit box", NULL) + 2;
++	bool run = ex_running() && m->hopping, tuned = run && sw_count, held = run && sp_talk == SP_SWEEP && m->manual_audio;
++	int bottom = ui_layout.hint_y - 2, rows = 3 * (tiny->h + 1), panel = bottom - rows - y - 3;
++	if (panel > f->h + 24) {
++		gfx_fill(0, y, w, panel, ex_heat[0]);
++		int top = y + f->h + 5;
++		sp_water(top, y + panel - top, w);
++		sb_init(&b, t, sizeof t);
++		if (!run) {
++			sb_str(&b, "OFF");
++		} else if (ui_view()->bcast_fault) {
++			sb_str(&b, "FM chip not answering");
++		} else if (sp_talk == SP_ASK) {
++			sb_str(&b, sp_spoke ? "I hear you..." : "Ask out loud");
++		} else if (sp_talk == SP_SEEK) {
++			sb_str(&b, "Reaching out...");
++		} else if (tuned) {
++			uint32_t khz = (EX_FM->lo + sp_at * EX_FM->step) / 1000u;
++			sb_u32(&b, khz / 1000u, 1);
++			sb_chr(&b, '.');
++			sb_u32(&b, khz % 1000u / 100u, 1);
++			if (held)
++				sb_str(&b, " hold");
++		} else {
++			sb_str(&b, "...");
++		}
++		sp_text(f, y + 3, w, t, held || sp_talk == SP_ASK ? SP_GREEN : EX_LINE);
++		if (run && sp_talk == SP_REPLY)
++			sp_say(y + panel - big->h - 14, w);
++		y += panel + 3;
++	}
++	sb_init(&b, t, sizeof t);
++	sb_u32(&b, sp_speeds[sp_speed], 1);
++	sb_str(&b, " ms");
++	sp_row(y, "^v", "Speed", t);
++	y += tiny->h + 1;
++	static const char *const orders[] = { "Random", "Upward", "Downward", "Random" };
++	sb_init(&b, t, sizeof t);
++	sb_str(&b, orders[sp_flags & RADIO_HOP_ORDER]);
++	sp_row(y, "1", "Order", t);
++	y += tiny->h + 1;
++	sp_row(y, "2", "Play", sp_flags & RADIO_HOP_STATIONS ? "Stations" : "All + static");
++	ui_draw_bottom(&ui_st, !run ? "OK start  Back" : sp_talk == SP_ASK ? "OK done  Back" : sp_talk == SP_SEEK ? "Wait  Back" :
++		held ? "OK ask  3 go on" : sp_talk == SP_REPLY ? "OK ask  3 go on" : "OK ask  3 hold");
++	ui_draw_banner(&ui_st);
++}
++
++static const ui_scr_def_t spirit_box_screen = {
++	.name = "spirit-box", .flags = SF_FIELD, .draw = sp_draw, .key = sp_key, .enter = sp_enter, .leave = ex_leave,
++};
++
++/* ---- Signal hunter ---- */
++#define SH_STEP 12500u
++#define SH_TRAIL 240u			// ten levels a second: the last 24 seconds
++#define SH_STRONG (-50)			// from here on the receiver stops telling closer from close
++static ex_band_t sh_band = { "Signal hunter", 0, 0, SH_STEP, 1 };
++static uint32_t sh_hz;
++static uint8_t sh_sound = RADIO_HUNT_BEEPS, sh_aside;	// sh_aside: raster steps beside the signal
++static int8_t sh_peak;
++static uint32_t sh_peak_ms, sh_seen;
++static uint16_t sh_smooth;		// 1/16 dB above -128
++#define sh_trail sw_rows
++
++static void sh_forget(void)
++{
++	sh_seen = 0;
++	sh_smooth = 0;
++	sh_peak = SW_NONE;
++}
++
++// The signal and two steps beside it, on whichever side the band goes on
++static bool sh_tune(void)
++{
++	uint32_t lo = sh_hz, at = sh_aside;
++	if (!board_in_band(lo, false) || !board_in_band(lo + 2u * SH_STEP, false)) {
++		lo -= 2u * SH_STEP;
++		at = 2u - at;
++	}
++	if (!board_in_band(sh_hz, false) || !board_in_band(lo, false) || (monitor_active() && !ex_running()) ||
++	    !radio_req_monitor_band(lo, lo + 2u * SH_STEP, SH_STEP, EX_THRESHOLD, 0, 0)) {
++		ui_toast("Can't hunt here");
++		return false;
++	}
++	sh_band.lo = lo;
++	sh_band.hi = lo + 2u * SH_STEP;
++	ex_on = &sh_band;
++	radio_req_monitor_hunt((uint16_t)at, sh_sound);
++	return true;
++}
++
++static void sh_enter(void)
++{
++	sh_hz = ui_frame()->arg && ex_open == EX_WATERFALL ? ui_view()->monitor_scan.sweep_hz : ui_view()->ch.rx_hz;
++	ex_open = EX_HUNT;
++	sh_aside = 0;
++	sh_forget();
++	(void)sh_tune();
++}
++
++static void sh_put(const radio_sweep_t *r, uint32_t now_ms)
++{
++	unsigned now = (unsigned)(r->dbm + 128) * 16u;
++	sh_trail[sh_seen % SH_TRAIL] = r->dbm;
++	sh_smooth = (uint16_t)(sh_seen ? (sh_smooth * 2u + now) / 3u : now);
++	++sh_seen;
++	if (r->dbm >= sh_peak) {
++		sh_peak = r->dbm;
++		sh_peak_ms = now_ms;
++	}
++}
++
++// The mean of a second, `back` levels ago
++static int sh_mean(unsigned back)
++{
++	int sum = 0;
++	for (unsigned i = 0; i < 10u; ++i)
++		sum += sh_trail[(sh_seen - 1u - back - i) % SH_TRAIL];
++	return sum / 10;
++}
++
++static bool sh_key(const input_event_t *ev)
++{
++	bool move = ev->action == ACT_NAV_UP || ev->action == ACT_NAV_DOWN;
++	if (ev->gesture != GESTURE_PRESS && !(move && ev->gesture == GESTURE_REPEAT))
++		return false;
++	if (move) {
++		uint32_t to = ev->action == ACT_NAV_UP ? sh_hz + SH_STEP : sh_hz - SH_STEP;
++		if (!board_in_band(to, false))
++			return true;
++		sh_hz = to;
++		sh_forget();
++	} else if (ev->action == ACT_DIGIT_1) {
++		sh_sound = (uint8_t)(sh_sound % 3u + 1u);
++	} else if (ev->action == ACT_DIGIT_2) {
++		sh_aside = (uint8_t)((sh_aside + 1u) % 3u);
++		sh_forget();		// other levels: not comparable
++	} else if (ev->action == ACT_SELECT) {
++		sh_forget();
++		if (ex_running()) {
++			ui_dirty();
++			return true;
++		}
++	} else {
++		return false;
++	}
++	(void)sh_tune();
++	ui_dirty();
++	return true;
++}
++
++// 0..255 over the 80 dB a handheld can tell apart
++static unsigned sh_level(int dbm)
++{
++	return dbm <= -120 ? 0 : dbm >= -40 ? 255u : (unsigned)(dbm + 120) * 255u / 80u;
++}
++
++static void sh_draw(void)
++{
++	const font_t *f = ui_layout.small, *big = ui_layout.large, *tiny = ui_layout.tiny;
++	char t[32];
++	sbuf_t b;
++	int w = gfx_width();
++	gfx_clear(ui_col.bg);
++	gfx_reserve_colors(ex_heat, EX_HEAT + 1u);
++	int y = ui_draw_top(ui_view(), &ui_st, "Signal hunter", NULL) + 2;
++	bool run = ex_running() && sh_seen;
++	int dbm = run ? sh_smooth / 16 - 128 : SW_NONE;
++	ex_text_freq(2, y, f, sh_hz, ui_col.fg);
++	if (sh_seen >= 30u && run) {	// this second against the one two seconds ago
++		int change = sh_mean(0) - sh_mean(20);
++		if (change >= 3)
++			ex_text_right(y, f, "WARMER", ui_col.fg);
++		else if (change <= -3)
++			ex_text_right(y, f, "COLDER", ui_col.dim);
++	}
++	y += f->h + 2;
++	sb_init(&b, t, sizeof t);
++	if (run) {
++		sb_i32(&b, dbm);
++		sb_str(&b, " dBm");
++	} else {
++		sb_str(&b, ex_running() ? "..." : "OFF");
++	}
++	const font_t *nf = gfx_text_width(big, t) <= w - 4 ? big : f;
++	gfx_text(nf, (w - gfx_text_width(nf, t)) / 2, y, t, ui_col.fg);
++	y += nf->h + 3;
++	int rows = 3 * (tiny->h + 1), bottom = ui_layout.hint_y - rows - 3, h = bottom - y;
++	if (h >= 16) {
++		int bar = h >= 90 ? 30 : h / 3, reach = run ? (int)sh_level(dbm) * w / 255 : 0;
++		gfx_fill(0, y, w, bar, ex_heat[0]);
++		for (int x = 0; x < reach; ++x) {	// gaps every tenth, so growing by one is easy to see
++			if (x * 20 / w != (x + 2) * 20 / w)
++				continue;
++			unsigned level = 60u + (unsigned)x * 195u / (unsigned)w;
++			for (int py = y + 2; py < y + bar - 2; ++py)
++				gfx_pixel(x, py, ex_heat[ex_shade(x, py, level, EX_HEAT)]);
++		}
++		if (run && sh_peak != SW_NONE)
++			gfx_fill((int)sh_level(sh_peak) * (w - 2) / 255, y, 2, bar, EX_LINE);
++		y += bar + 3;
++		int trail = bottom - y;
++		if (trail >= 8) {		// the newest on the right: turn round slowly and look for the hill
++			gfx_fill(0, y, w, trail, ex_heat[0]);
++			for (int g = 1; g < 4; ++g)
++				gfx_hline(0, y + g * trail / 4, w, ex_heat[1]);
++			int last = -1;
++			for (int x = w - 1, i = 0; run && x >= 0 && i < (int)SH_TRAIL && (uint32_t)i < sh_seen; --x, ++i) {
++				unsigned level = sh_level(sh_trail[(sh_seen - 1u - (uint32_t)i) % SH_TRAIL]);
++				int top = bottom - 1 - (int)level * (trail - 2) / 255;
++				for (int py = top; py < bottom; ++py)
++					gfx_pixel(x, py, ex_heat[ex_shade(x, py, (unsigned)(bottom - py) * 235u / (unsigned)trail + 20u, EX_HEAT)]);
++				int a = last < 0 || top < last ? top : last, z = last < 0 || top > last ? top : last;
++				gfx_vline(x, a, z - a + 1, EX_LINE);
++				last = top;
++			}
++		}
++	}
++	y = bottom + 2;
++	sb_init(&b, t, sizeof t);
++	if (run && sh_peak != SW_NONE) {
++		sb_i32(&b, sh_peak);
++		sb_str(&b, " dBm, ");
++		sb_u32(&b, (ui_st.now_ms - sh_peak_ms) / 1000u, 1);
++		sb_str(&b, " s ago");
++	}
++	sp_row(y, "OK", "Best", t);
++	y += tiny->h + 1;
++	static const char *const sounds[] = { "", "Beeps", "Radio", "Silent" };
++	sp_row(y, "1", "Sound", sounds[sh_sound]);
++	y += tiny->h + 1;
++	static const char *const aside[] = { "Off", "12.5 kHz", "25 kHz" };
++	if (run && !sh_aside && dbm >= SH_STRONG)
++		sp_row(y, "2", "Too strong:", "step aside");
++	else
++		sp_row(y, "2", "Step aside", aside[sh_aside]);
++	ui_draw_bottom(&ui_st, !ex_running() ? "OK start  Back" : "OK new best  Back");
++	ui_draw_banner(&ui_st);
++}
++
++static const ui_scr_def_t signal_hunter_screen = {
++	.name = "signal-hunter", .flags = SF_FIELD, .draw = sh_draw, .key = sh_key, .enter = sh_enter, .leave = ex_leave,
++};
++
++/* ---- Daisy: the one tool here that transmits (radio_sm.c daisy_send checks everything again) ---- */
++#include "radio/daisy.h"
++#include "radio/airpic.h"
++#define DY_ROW_MS 30u			// one line of the waterfall
++#define DY_DIGITS 7u			// 145.5125
++static bool dy_all, dy_on, dy_air;
++static uint8_t dy_pic;			// the picture this screen sends, from 1; 0: Daisy
++static bool dy_side;			// for a waterfall that runs sideways
++static const char *const dy_pics[AIRPIC_COUNT] = { "HX logo", "Pentagram" };
++static uint32_t dy_start, dy_drawn, dy_hz = 145525000u;
++static uint8_t dy_typed;		// digits typed so far; 0: not typing
++static char dy_text[DY_DIGITS + 1u];
++
++static bool dy_busy(void) { return ui_view()->cw.daisy || ui_view()->cw.rf_tx || ui_view()->cw.preview; }
++
++static void dy_req(uint8_t action, uint32_t arg) { radio_req_cw(action, (uint8_t)arg, (uint16_t)(arg >> 8)); }
++
++static uint8_t dy_pic_cmd(uint8_t first) { return (uint8_t)(first + 2u * (dy_pic - 1u) + dy_side); }
++
++static void dy_stop(void) { radio_req_cw(CW_CANCEL, ui_view()->cw.wpm, ui_view()->cw.pitch_hz); }
++
++static void dy_enter(void)
++{
++	dy_on = false;
++	dy_typed = 0;
++}
++
++static void dy_accept(void)
++{
++	uint32_t hz = 0;
++	for (unsigned i = 0; i < DY_DIGITS; ++i)
++		hz = hz * 10u + (i < dy_typed ? (uint32_t)(dy_text[i] - '0') : 0u);
++	dy_typed = 0;
++	if (daisy_band(hz * 100u))
++		dy_hz = hz * 100u;
++	else
++		ui_toast("Only 144-146, 430-440");
++}
++
++static bool dy_key(const input_event_t *ev)
++{
++	if (ev->gesture != GESTURE_PRESS)
++		return false;
++	if (dy_busy()) {		// any key but Back stops it; Back leaves, which stops it too
++		if (ev->action == ACT_BACK)
++			return false;
++		dy_stop();
++	} else if (ev->action >= ACT_DIGIT_0 && ev->action <= ACT_DIGIT_9) {
++		dy_text[dy_typed++] = (char)('0' + ev->action - ACT_DIGIT_0);
++		if (dy_typed == DY_DIGITS)
++			dy_accept();
++	} else if (dy_typed && ev->action == ACT_BACK) {
++		--dy_typed;
++	} else if (dy_typed && ev->action == ACT_SELECT) {
++		dy_accept();		// this press never sends
++	} else if (ev->action == ACT_SELECT) {
++		dy_req(dy_pic ? dy_pic_cmd(CW_SEND_PICTURE) : dy_all ? CW_SEND_DAISY_ALL : CW_SEND_DAISY, daisy_arg(dy_hz));
++	} else if (ev->action == ACT_QUICK) {
++		radio_req_cw(dy_pic ? dy_pic_cmd(CW_PLAY_PICTURE) : dy_all ? CW_PLAY_DAISY_ALL : CW_PLAY_DAISY, ui_view()->cw.wpm, ui_view()->cw.pitch_hz);
++	} else if (ev->action == ACT_NAV_UP || ev->action == ACT_NAV_DOWN) {
++		if (dy_pic)
++			dy_side = !dy_side;
++		else
++			dy_all = !dy_all;
++	} else {
++		return false;
++	}
++	ui_dirty();
++	return true;
++}
++
++static void dy_tick(uint32_t now_ms)
++{
++	if (ui_frame()->scr != SCR_DAISY)
++		return;
++	bool air = ui_view()->cw.rf_tx, on = dy_busy();
++	if (on != dy_on || air != dy_air) {	// the picture starts with the sound, not while listening
++		dy_start = now_ms + (dy_pic ? AIRPIC_LEAD_MS : air ? 300u : 0u);
++		ui_dirty();
++	} else if (on && now_ms - dy_drawn >= 60u) {
++		ui_dirty();
++	}
++	dy_on = on;
++	dy_air = air;
++}
++
++static const char *dy_why(void)
++{
++	switch (ui_view()->cw.tx_deny) {
++	case TXDENY_BAND: return "Ham bands only";
++	case TXDENY_NO_CALLSIGN: return "Radio name: your callsign";
++	case TXDENY_BUSY: return "Somebody is talking";
++	case TXDENY_INHIBIT: return "Transmitting is off";
++	case TXDENY_BATTERY: return "Battery too low";
++	case TXDENY_NONE: return "Busy: stop scan, try again";
++	default: return "The radio refused";
++	}
++}
++
++// What sounds ms into the song: how strong (0-255), and where across the picture (0-255). Each note flares up and
++// fades, and the light glides to the next one
++static unsigned dy_glow(uint32_t ms, unsigned count, unsigned *at)
++{
++	uint32_t from = 0;
++	for (unsigned i = 0; i < count; ++i) {
++		uint32_t len = daisy_notes[i].beats * DAISY_BEAT_MS, in = ms - from;
++		if (in < len) {
++			unsigned here = 24u + (daisy_hz[daisy_notes[i].pitch] - 587u) * 207u / 588u;
++			unsigned next = i + 1u < count ? 24u + (daisy_hz[daisy_notes[i + 1u].pitch] - 587u) * 207u / 588u : here;
++			uint32_t left = len - in;
++			uint32_t part = left < 180u ? 180u - left : 0;	// 0-180, eased at both ends
++			part = part * part * (540u - 2u * part) / 32400u;
++			*at = (unsigned)((here * (180u - part) + next * part) / 180u);
++			unsigned level = 255u - (unsigned)(in * 60u / len);
++			if (in < 90u)
++				level = level * (unsigned)(in + 90u) / 180u;
++			return left < 180u ? level * (unsigned)(left + 180u) / 360u : level;
++		}
++		from += len;
++	}
++	*at = 128;
++	return 0;
++}
++
++// The level at a pixel: a bright core, a wide glow round it, and the faint grain of a receiver's noise
++static unsigned dy_light(int x, unsigned grain, int w, int mid, unsigned glow)
++{
++	int far = x > mid ? x - mid : mid - x, core = w / 18 + 2, wide = w / 4;
++	uint32_t r = ((uint32_t)x >> 1) * 374761393u + (uint32_t)grain * 668265263u;
++	r = (r ^ (r >> 13)) * 1274126177u;
++	unsigned v = 8u + ((r >> 16) % 20u + (r >> 24) % 20u) / 2u;
++	if (far < wide)
++		v += glow * 90u / 255u * (unsigned)((wide - far) * (wide - far)) / (unsigned)(wide * wide);
++	if (far < core)
++		v += glow * 150u / 255u * (unsigned)(core * core - far * far) / (unsigned)(core * core);
++	return v > 255u ? 255u : v;
++}
++
++static void dy_plot(int y, int h, int w, uint32_t ms, unsigned count)
++{
++	int trace = h * 30 / 100, base = y + trace - 1, last = base;
++	unsigned at, glow = dy_glow(ms, count, &at), seed = ms / DY_ROW_MS;
++	int mid = (int)at * w / 256;
++	if (!ms)			// not begun: only the noise
++		glow = 0;
++	gfx_fill(0, y, w, h, ex_heat[0]);
++	for (int g = 1; g < 8; ++g)
++		gfx_vline(g * w / 8, y, trace, ex_heat[1]);
++	for (int x = 0; x < w; ++x) {		// the spectrum now
++		int top = base - (int)dy_light(x, seed, w, mid, glow) * (trace - 3) / 255;
++		for (int py = top + 1; py < base; ++py)
++			gfx_pixel(x, py, ex_heat[1u + ex_shade(x, py, (unsigned)((base - py) * 255 / trace), 6u)]);
++		int a = top < last ? top : last, b = top < last ? last : top;
++		gfx_vline(x, a, b - a + 1, EX_LINE);
++		last = top;
++	}
++	for (int py = trace; py < h; ++py) {	// what sounded before, falling
++		uint32_t ago = (uint32_t)(py - trace) * DY_ROW_MS;
++		glow = ago <= ms ? dy_glow(ms - ago, count, &at) : 0;
++		mid = (int)at * w / 256;
++		glow = glow * (unsigned)(5 * h - 2 * py) / (unsigned)(5 * h);
++		unsigned run = 0;
++		int start = 0;
++		for (int x = 0; x <= w; ++x) {
++			unsigned c = x < w ? ex_shade(x, y + py, dy_light(x, seed - (unsigned)(py - trace), w, mid, glow), EX_HEAT) :
++				EX_HEAT + 1u;
++			if (c == run)
++				continue;
++			if (run && x > start)
++				gfx_hline(start, y + py, x - start, ex_heat[run]);
++			start = x;
++			run = c;
++		}
++	}
++}
++
++// The picture as a waterfall shows it: whole at rest, line by line while it sounds
++__attribute__((noinline)) static void dy_picture(int y, int h, int w, uint32_t ms)
++{
++	int size = h < w ? h : w, x0 = (w - size) / 2, y0 = y + (h - size) / 2;
++	int done = ms >= AIRPIC_MS ? size : (int)(ms * (uint32_t)size / AIRPIC_MS);	// how much of it has sounded
++	gfx_fill(0, y, w, h, ex_heat[0]);
++	for (int py = y; py < y + h; ++py) {
++		unsigned run = 0;
++		int start = 0;
++		for (int x = 0; x <= w; ++x) {
++			unsigned c = EX_HEAT + 1u;
++			if (x < w) {
++				int sx = x - x0, sy = py - y0;
++				bool lit = false;
++				if (sx >= 0 && sx < size && sy >= 0 && sy < size) {
++					if (dy_side)		// it grows to the right
++						lit = sx < done && airpic_sent(dy_pic - 1u, true, (unsigned)sx * AIRPIC_SIZE / (unsigned)size,
++							AIRPIC_SIZE - 1u - (unsigned)sy * AIRPIC_SIZE / (unsigned)size);
++					else			// the newest line on top, pushing the others down
++						lit = sy < done && airpic_sent(dy_pic - 1u, false, (unsigned)(done - 1 - sy) * AIRPIC_SIZE / (unsigned)size,
++							(unsigned)sx * AIRPIC_SIZE / (unsigned)size);
++				}
++				unsigned grain = sp_hash((uint32_t)x >> 1, (uint32_t)(dy_side ? py : py - done)) % 28u;
++				c = ex_shade(x, py, lit ? 170u + grain * 2u : 8u + grain, EX_HEAT);
++			}
++			if (c == run)
++				continue;
++			if (run && x > start)
++				gfx_hline(start, py, x - start, ex_heat[run]);
++			start = x;
++			run = c;
++		}
++	}
++}
++
++static void dy_draw(void)
++{
++	static const char *const words[] = { "Daisy, Daisy", "give me your", "answer, do", "I'm half crazy", "all for the", "love of you",
++		"It won't be a", "stylish marriage", "I can't afford", "a carriage", "But you'll look", "sweet upon", "the seat of a",
++		"bicycle built", "for two" };
++	static const uint8_t from[] = { 0, 4, 7, 10, 14, 17, 20, 24, 28, 32, 35, 38, 41, 45, 49 };
++	const font_t *f = ui_layout.small, *big = ui_layout.large, *tiny = ui_layout.tiny;
++	const radio_view_t *v = ui_view();
++	int w = gfx_width();
++	char t[16];
++	sbuf_t b;
++	gfx_clear(ui_col.bg);
++	gfx_reserve_colors(ex_heat, EX_HEAT + 1u);
++	gfx_reserve_colors(&(const color_t){ EX_LINE }, 1);
++	int y = ui_draw_top(v, &ui_st, dy_pic ? dy_pics[dy_pic - 1u] : "Daisy", NULL) + 2;
++	dy_drawn = ui_st.now_ms;
++	unsigned count = dy_all ? DAISY_ALL : DAISY_SHORT, now = 0;
++	bool sound = v->cw.rf_tx || v->cw.preview, listen = v->cw.daisy && !v->cw.rf_tx;
++	uint32_t total = (dy_all ? 96u : 24u) * DAISY_BEAT_MS;
++	if (dy_pic) {
++		total = AIRPIC_MS;
++		count = 0;
++	}
++	uint32_t ms = !dy_busy() ? dy_pic ? AIRPIC_MS : 5700u : sound && dy_on && (int32_t)(ui_st.now_ms - dy_start) > 0 ?
++		ui_st.now_ms - dy_start : 0;	// at rest: a still of the first line
++	for (uint32_t end = 0; now < count && (end += daisy_notes[now].beats * DAISY_BEAT_MS) <= ms; ++now)
++		;
++
++	sb_init(&b, t, sizeof t);
++	if (dy_typed)
++		for (unsigned i = 0; i < (dy_typed > 6u ? DY_DIGITS : 6u); ++i) {
++			if (i == 3u)
++				sb_str(&b, ".");
++			char c[2] = { i < dy_typed ? dy_text[i] : '_', 0 };
++			sb_str(&b, c);
++		}
++	else
++		sb_freq(&b, dy_hz);
++	const font_t *nf = gfx_text_width(big, t) <= w - 4 ? big : f;
++	gfx_text(nf, (w - gfx_text_width(nf, t)) / 2, y, t, ui_col.fg);
++	y += nf->h + 2;
++	const char *line = dy_typed ? "OK when done" : v->cw.refused ? dy_why() : listen ? "Listening first" :
++		!sound ? "Type a frequency" : ms >= total ? (v->cw.rf_tx && !dy_pic ? "Your callsign" : "") : dy_pic ? "Drawing" : "";
++	if (sound && now < count)
++		for (unsigned i = 0; i < sizeof from; ++i)
++			if (from[i] <= now)
++				line = words[i];
++	const font_t *lf = gfx_text_width(f, line) <= w - 4 ? f : tiny;
++	gfx_text(lf, (w - gfx_text_width(lf, line)) / 2, y, line, sound || v->cw.refused ? ui_col.fg : ui_col.dim);
++	y += f->h + 3;
++	int bottom = ui_layout.hint_y - 2 * (tiny->h + 1) - 3, h = bottom - y;
++	if (h >= 24 && dy_pic)
++		dy_picture(y, h, w, ms);
++	else if (h >= 24)
++		dy_plot(y, h, w, ms, count);
++	y = bottom + 2;
++	sp_row(y, "*", "On speaker", v->cw.rf_tx ? "ON AIR" : v->cw.preview ? "Playing" : "");
++	if (dy_pic)
++		sp_row(y + tiny->h + 1, "^v", "Runs", dy_side ? "Sideways" : "Down");
++	else
++		sp_row(y + tiny->h + 1, "^v", "Length", dy_all ? "Whole, 29 s" : "Short, 7 s");
++	ui_draw_bottom(&ui_st, dy_busy() ? "OK stop  Back" : dy_typed ? "OK set  Back delete" : "OK SEND ON AIR");
++	ui_draw_banner(&ui_st);
++}
++
++static const ui_scr_def_t daisy_screen = {
++	.name = "daisy", .flags = SF_FIELD, .draw = dy_draw, .key = dy_key, .enter = dy_enter, .leave = dy_stop,
++};
++
++static uint16_t pictures_count(void) { return AIRPIC_COUNT; }
++static void pictures_item(uint16_t row, ui_item_t *it)
++{
++	if (row < AIRPIC_COUNT)
++		str_copy(it->label, sizeof it->label, dy_pics[row]);
++}
++static void pictures_select(uint16_t row, bool hold)
++{
++	(void)hold;
++	if (row >= AIRPIC_COUNT)
++		return;
++	dy_pic = (uint8_t)(row + 1u);
++	ui_push(SCR_DAISY, 0);
++}
++
++static const char *pictures_title(void) { return "Waterfall pictures"; }
++
++static const ui_scr_def_t pictures_screen = {
++	.name = "pictures", .flags = SF_LIST | SF_FIELD, .title = pictures_title, .hint = TRN(HINT_BACK, "Back"),
++	.count = pictures_count, .item = pictures_item, .select = pictures_select,
++};
++
++// Every UI tick, so nothing is missed with the display asleep or another screen on top
++__attribute__((noinline)) void ui_explorer_tick(const radio_view_t *v, uint32_t now_ms)
++{
++	const radio_monitor_view_t *m = &v->monitor_scan;
++	nw_tick(m, now_ms);
++	dy_tick(now_ms);
++	sp_tick(now_ms);
++	if (ex_open == EX_NONE && ui_frame()->scr == SCR_BAND_WATERFALL && !monitor_active())
++		bw_enter();		// back from the hunter
++	if (ex_open == EX_NONE || !m->band || m->spectrum_first != ex_on->lo || m->spectrum_step != ex_on->step ||
++	    m->hopping != (ex_open == EX_SPIRIT))
++		return;
++	if ((int32_t)(ex_seq - m->sweep_base) < 0 || (int32_t)(m->sweep_seq - ex_seq) < 0)
++		ex_seq = m->sweep_base;
++	if (m->sweep_seq - ex_seq > RADIO_SWEEP_RING)
++		ex_seq = m->sweep_seq - RADIO_SWEEP_RING;
++	for (; ex_seq != m->sweep_seq; ++ex_seq) {
++		const radio_sweep_t *r = &m->sweep[ex_seq % RADIO_SWEEP_RING];
++		if (ex_open == EX_WATERFALL)
++			sw_put(r);
++		else if (ex_open == EX_HUNT)
++			sh_put(r, now_ms);
++		else if (ex_open == EX_SPIRIT)
++			sp_put(r);
++		else if (r->open)
++			nw_hit(ex_on->lo + r->at * ex_on->step, r->dbm, now_ms);
++	}
++}
+diff --git a/core/ui/ui.c b/core/ui/ui.c
+index 688ec61de9268fd5954a62e86a70f8dc6bf3c570..5794437598f1ce093b3c82449ba9aafc55554ff8 100644
+--- a/core/ui/ui.c
++++ b/core/ui/ui.c
+@@ -124,11 +124,8 @@ static void ui_task(void *arg)
+ 		ui_accent_set((uint8_t)ui_svc_setting_get(UI_SET_ACCENT));
+ #endif
+ 		ui_layout_init();
+-		char line1[17], line2[17];
+-		ui_svc_boot_text(line1, line2);
+-		// the release name when this is one (v26.11), else the commit
+ 		gfx_frame_begin();
+-		ui_draw_user_splash(board.name, RFOUNDRY_RELEASE[0] != '\0' ? RFOUNDRY_RELEASE : RFOUNDRY_GIT, line1, line2);
++		ui_draw_logo();
+ 		gfx_flush();
+ 	}
+ 	ui_app_init();
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index 3f58dc567d688518be317057f9922680588b6aa5..4f51b8371d7e4de9526b4b08e269328a39838039 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -3479,7 +3479,7 @@ void ui_app_key(const input_event_t *ev)
+ #endif
+ #if CONFIG_CW
+ 			stack[sp].scr != SCR_RTTY_RX && stack[sp].scr != SCR_PSK_RX &&
+-			stack[sp].scr != SCR_MORSE && stack[sp].scr != SCR_DATA_KB && stack[sp].scr != SCR_TG_DIAL &&
++			stack[sp].scr != SCR_MORSE && stack[sp].scr != SCR_DAISY && stack[sp].scr != SCR_DATA_KB && stack[sp].scr != SCR_TG_DIAL &&
+ #endif
+ 			!ON_BL_TEST()) {	// * steps the rate in the backlight tests
+ 		ui_push(SCR_QUICK, 0);
+@@ -3708,6 +3708,9 @@ bool ui_app_tick(const radio_view_t *v, uint32_t now_ms)
+ #if CONFIG_RSSI_GRAPH
+ 	if (ui_app_rssi_graph_open())
+ 		ui_rssi_tick(v, now_ms);
++#endif
++#if CONFIG_MONITOR_SCAN
++	ui_explorer_tick(v, now_ms);
+ #endif
+ 	if (soft_off && view->hotspot)
+ 		soft_off_exit();	// the host started hotspot mode: wake, the receiver has to work
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 6c2e6939f9dcd1b6bc68fda785d9fe94bb55f060..9f5baf08ee5eeca01c4b2980a48603c9b5395839 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -6663,9 +6663,7 @@ static void splash_preview_draw(void)
+ 		ui_draw_home(v, &ui_st);
+ 		return;
+ 	}
+-	char line1[CODEPLUG_NAME_LEN + 1], line2[CODEPLUG_NAME_LEN + 1];
+-	ui_svc_boot_text(line1, line2);
+-	ui_draw_user_splash(board.name, RFOUNDRY_RELEASE[0] != '\0' ? RFOUNDRY_RELEASE : RFOUNDRY_GIT, line1, line2);
++	ui_draw_logo();
+ }
+ 
+ static const ui_scr_def_t splash_preview_screen = {
+@@ -7163,7 +7161,7 @@ static uint16_t about_max;	// the largest first line (from the last draw)
+ 
+ // The text's bytes: the two lists make generated, this build's font lines, and 296 for the rest (the version lines,
+ // the labels, and 35 for a translation's longer ones). A fixed size cut the last lines off where the lists are long
+-#define ABOUT_TEXT_MAX (296u + RFOUNDRY_ABOUT_LIST_BYTES + (CONFIG_FONT_AA ? 32u : 0u) + (CONFIG_LANG_ZH ? 48u : 0u))
++#define ABOUT_TEXT_MAX (404u + RFOUNDRY_ABOUT_LIST_BYTES + (CONFIG_FONT_AA ? 32u : 0u) + (CONFIG_LANG_ZH ? 48u : 0u))
+ 
+ static const char *about_text(void)
+ {
+@@ -7180,7 +7178,7 @@ static const char *about_text(void)
+ 	// wider than the display and the release wrapped without its label. A release: its name, then the commit it was
+ 	// built from; any other build: the commit alone
+ 	sb_str(&b, TR(ABOUT_BODY_FIRMWARE, "Firmware: "));
+-	sb_str(&b, "RadioFoundry\n");
++	sb_str(&b, FIRMWARE_OWNER "\nBased on: RadioFoundry, DM32-nxdn-p25\n");
+ 	if (RFOUNDRY_RELEASE[0] != '\0') {
+ 		sb_str(&b, TR(ABOUT_BODY_RELEASE, "Release: "));
+ 		sb_str(&b, RFOUNDRY_RELEASE);
+@@ -7200,7 +7198,7 @@ static const char *about_text(void)
+ 	sb_str(&b, board.name);
+ 	sb_chr(&b, '\n');
+ 	sb_str(&b, TR(ABOUT_BODY_LICENSE, "License: "));
+-	sb_str(&b, "MIT, (c) 2026 The RadioFoundry Authors\n");
++	sb_str(&b, "MIT, (c) 2026 The RadioFoundry Authors\nExplorer tools: GPL-3.0, (c) 2026 " FIRMWARE_OWNER "\n");
+ 	// The authors (the copyright line above) are everyone who has contributed: too many to list here, so the page
+ 	// names the maintainers (AUTHORS) and says where the contributors are listed. One maintainer per line, in AUTHORS
+ 	// order: a comma-joined list wraps mid-name on every display
+@@ -9231,6 +9229,7 @@ static void monitor_leave(void)
+ }
+ 
+ #include "rf_waterfall.inc"
++#include "explorer_ui.inc"
+ 
+ static const ui_scr_def_t monitor_scan_screen = {
+ 	.name = "monitor-scan", .flags = SF_LIST | SF_FIELD, .prefix = TRN(MSCAN_TITLE, "Frequency Scan"),
+@@ -9376,6 +9375,10 @@ bool ui_morse_tx_confirm(uint8_t screen, uint16_t focus)
+ {
+ 	if (screen == SCR_DATA_KB && data_kb_send_focused())
+ 		return true;
++#if CONFIG_MONITOR_SCAN
++	if (screen == SCR_DAISY)
++		return true;
++#endif
+ 	if (screen == SCR_MESSAGE_TEXT && (text_done == morse_send_text || text_done == rtty_send_text || text_done == psk_send_text))
+ 		return true;
+ #if CONFIG_CHANNEL_EDIT
+@@ -10044,8 +10047,11 @@ static const ui_scr_def_t paging_numeric_screen={
+     .name="paging_numeric",.flags=SF_FIELD,.draw=paging_numeric_draw,
+     .key=paging_numeric_key,.enter=paging_numeric_enter,.leave=data_rx_stop,
+ };
++#if !CONFIG_MONITOR_SCAN	// else explorer_ui.inc declares it: its screens use the same memory
+ #define AUDIO_HIST_ROWS 128u
+-static uint8_t audio_hist[AUDIO_HIST_ROWS][48], spec_smooth[96], spec_peak[96];
++static uint8_t audio_hist[AUDIO_HIST_ROWS][48];
++#endif
++static uint8_t spec_smooth[96], spec_peak[96];
+ static uint8_t wf_lut_b0[320], wf_lut_f[320];
+ static int wf_lut_w;
+ static uint8_t audio_next, audio_count, audio_seq, audio_epoch, spec_decay;
+@@ -10461,14 +10467,44 @@ static void pc_signal_select(uint16_t row, bool hold)
+     else if (row == signal_tools_count()) ui_push(SCR_APRS_SONDE, 0);
+ }
+ #endif
+-static const ui_scr_def_t signal_tools_screen = {
+-	.name = "signal-tools", .flags = SF_LIST | SF_FIELD, .prefix = TRN(SIGNAL_TOOLS_TITLE, "Signal tools"),
+-	.hint = TRN(HINT_BACK, "Back"), 
+ #if CONFIG_APRS_RX
+-    .count = pc_signal_count, .item = pc_signal_item, .select = pc_signal_select,
++#define EX_BASE(what) pc_signal_##what
+ #else
+-    .count = signal_tools_count, .item = signal_tools_item, .select = signal_tools_select,
++#define EX_BASE(what) signal_tools_##what
++#endif
++#define EX_TOOLS (CONFIG_MONITOR_SCAN ? 6u : 0u)
++static uint16_t ex_tools_count(void) { return EX_BASE(count)() + EX_TOOLS; }
++static void ex_tools_item(uint16_t row, ui_item_t *it)
++{
++#if CONFIG_MONITOR_SCAN
++	static const char *const names[] = { "Band waterfall", "Night watch", "Spirit box", "Signal hunter", "Daisy",
++		"Waterfall pictures" };
++	if (row >= EX_BASE(count)()) {
++		if (row < ex_tools_count())
++			str_copy(it->label, sizeof it->label, names[row - EX_BASE(count)()]);
++		return;
++	}
+ #endif
++	EX_BASE(item)(row, it);
++}
++static void ex_tools_select(uint16_t row, bool hold)
++{
++#if CONFIG_MONITOR_SCAN
++	static const uint8_t screens[] = { SCR_BAND_WATERFALL, SCR_NIGHT_WATCH, SCR_SPIRIT_BOX,
++		SCR_SIGNAL_HUNTER, SCR_DAISY, SCR_PICTURES };
++	if (row >= EX_BASE(count)()) {
++		dy_pic = 0;
++		if (row < ex_tools_count())
++			ui_push(screens[row - EX_BASE(count)()], 0);
++		return;
++	}
++#endif
++	EX_BASE(select)(row, hold);
++}
++static const ui_scr_def_t signal_tools_screen = {
++	.name = "signal-tools", .flags = SF_LIST | SF_FIELD, .prefix = TRN(SIGNAL_TOOLS_TITLE, "Signal tools"),
++	.hint = TRN(HINT_BACK, "Back"), 
++	.count = ex_tools_count, .item = ex_tools_item, .select = ex_tools_select,
+ };
+ #endif
+ 
+@@ -13176,6 +13212,12 @@ const ui_scr_def_t *const ui_scr[SCR_COUNT] = {
+ #if CONFIG_MONITOR_SCAN
+ 	[SCR_MONITOR_SCAN] = &monitor_scan_screen,
+ 	[SCR_RF_WATERFALL] = &rf_waterfall_screen,
++	[SCR_BAND_WATERFALL] = &band_waterfall_screen,
++	[SCR_NIGHT_WATCH] = &night_watch_screen,
++	[SCR_SPIRIT_BOX] = &spirit_box_screen,
++	[SCR_SIGNAL_HUNTER] = &signal_hunter_screen,
++	[SCR_DAISY] = &daisy_screen,
++	[SCR_PICTURES] = &pictures_screen,
+ #endif
+ #if CONFIG_CW
+ 	[SCR_MORSE] = &morse_screen,
+diff --git a/core/ui/ui_nav.h b/core/ui/ui_nav.h
+index 8240b516926df94355d323ff1bebed52916873bf..ff507c1356bf03a63c379e689c65f6f3cc379c0e 100644
+--- a/core/ui/ui_nav.h
++++ b/core/ui/ui_nav.h
+@@ -95,7 +95,7 @@ typedef enum {
+ 	SCR_DTMF_MEMORY,
+ #endif
+ #if CONFIG_MONITOR_SCAN
+-	SCR_RF_WATERFALL,
++	SCR_RF_WATERFALL, SCR_BAND_WATERFALL, SCR_NIGHT_WATCH, SCR_SPIRIT_BOX, SCR_SIGNAL_HUNTER, SCR_DAISY, SCR_PICTURES,
+ #endif
+ #if CONFIG_CW
+ 	SCR_DTMF_RX, SCR_RTTY_RX, SCR_PSK_RX, SCR_VIS_RX, SCR_AUDIO_FFT, SCR_PAGING_ALPHA, SCR_PAGING_NUMERIC, SCR_DATA_KB, SCR_TG_DIAL,
+@@ -187,6 +187,9 @@ extern const ui_scr_def_t ui_rssi_graph_screen;
+ void ui_rssi_reset(void);
+ void ui_rssi_tick(const radio_view_t *v, uint32_t now_ms);
+ #endif
++#if CONFIG_MONITOR_SCAN
++void ui_explorer_tick(const radio_view_t *v, uint32_t now_ms);	// explorer tools: collects what the sweep measured
++#endif
+ ui_frame_t *ui_frame(void);
+ uint8_t ui_depth(void);
+ #if CONFIG_STARTUP_PIN
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index dcd39cee691cd1e449c2457a678b6259cc9c78a3..6c83e87a87d4c914a87e48d3a3602a3e58886059 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -70,7 +70,6 @@ static uint8_t ui_accent;	// UI_ACCENT_*
+ static bool ui_strip_fill;
+ 
+ #if CONFIG_UI_KAWAII
+-#include "kawaii_photo.h"
+ #define ROSE_PAPER RGB565(255, 240, 245)
+ #define ROSE_CARD RGB565(255, 250, 252)
+ #define ROSE_SOFT RGB565(255, 213, 229)
+@@ -190,61 +189,6 @@ static void kawaii_center(const font_t *f, int y, const char *text, color_t c)
+ 	gfx_text(f, (gfx_width() - gfx_text_width(f, fit)) / 2, y, fit, c);
+ }
+ 
+-static void kawaii_boot(const char *board_name, const char *version, const char *line1, const char *line2)
+-{
+-	int w = gfx_width(), h = gfx_height();
+-	int side = h >= 300 ? 192 : 144, x = (w - side) / 2, y = h >= 300 ? 35 : 20;
+-	gfx_clear(ROSE_PAPER);
+-	kawaii_card(x - 5, y - 5, side + 10, side + 10, ROSE_SOFT);
+-	kawaii_bow(w / 2 - 9, y - 16, ROSE_ACCENT);
+-	kawaii_star(6, y + 20, ROSE_ACCENT);
+-	kawaii_star(w - 13, y + side - 25, ROSE_ACCENT);
+-	// Decode the original packed pixels into a 256-byte circular history.
+-#if CONFIG_SPLASH_IMAGE
+-	uint8_t *history = (uint8_t *)ui_render_text();
+-#else
+-	uint8_t history[256];
+-#endif
+-	const uint8_t *src = kawaii_photo;
+-	unsigned pos = 0;
+-	int py = 0;
+-	while (pos < 18432u) {
+-		unsigned token = *src++, n = token < 128u ? token + 1u : token - 128u + 3u;
+-		unsigned dist = token < 128u ? 0u : *src++ + 1u;
+-		while (n--) {
+-			history[pos & 255u] = dist ? history[(pos - dist) & 255u] : *src++;
+-			pos++;
+-			if (pos % 96u || py >= side || (unsigned)(py * 192 / side) != pos / 96u - 1u)
+-				continue;
+-			for (int px = 0; px < side; px++) {
+-				unsigned col = (unsigned)(px * 192 / side);
+-				uint8_t b = history[(pos - 96u + col / 2u) & 255u];
+-				gfx_pixel(x + px, y + py, kawaii_photo_palette[(col & 1u) ? b & 15u : b >> 4]);
+-			}
+-			py++;
+-		}
+-	}
+-	int ly = y + side + 12;
+-	if (line1 != NULL && line1[0]) {
+-		kawaii_center(ui_layout.small, ly, line1, ROSE_INK);
+-		ly += ui_layout.small->h;
+-	}
+-	if (line2 != NULL && line2[0]) {
+-		kawaii_center(ui_layout.small, ly, line2, ROSE_INK);
+-		ly += ui_layout.small->h;
+-	}
+-	if (ly + 12 < h - ui_layout.tiny->h - 3) {
+-		kawaii_heart(w / 2 - 15, ly + 2, ROSE_ACCENT);
+-		kawaii_heart(w / 2 + 8, ly + 2, ROSE_ACCENT);
+-	}
+-	char foot[48];
+-	sbuf_t b;
+-	sb_init(&b, foot, sizeof foot);
+-	sb_str(&b, board_name);
+-	sb_chr(&b, ' ');
+-	sb_str(&b, version);
+-	kawaii_center(ui_layout.tiny, h - ui_layout.tiny->h - 2, foot, ROSE_INK);
+-}
+ #else
+ #define kawaii() false
+ #define centered_home() false
+@@ -1307,86 +1251,68 @@ void ui_draw_hint(const char *text, bool toast)
+ 
+ // --- boot splash ---
+ 
+-// The mark: a hexagon with a skyline behind a handheld radio, signal arcs either side of its antenna. It is drawn
+-// per pixel from shapes laid out on a 1024 grid (hex radius 482, center 512,512), so it scales to every display class
+-// with no bitmap. Six flat colors fit the 16-entry palette of a 4 bpp panel. On a 1 bpp panel the hexagon is solid ink
+-// with the radio and arcs cut out of it, and a small mark has one arc a side, so the strokes stay a pixel or more
+-
+-static const color_t ORANGE = RGB565(242, 96, 31), SKY = RGB565(203, 74, 24), CREAM = RGB565(255, 243, 220),
+-	BROWN = RGB565(59, 23, 9), AMBER = RGB565(255, 179, 71), PEACH = RGB565(255, 217, 168);
+-
+-static bool in_rrect(int px, int py, int x, int y, int w, int h, int r)
+-{
+-	if (px < x || px >= x + w || py < y || py >= y + h)
+-		return false;
+-	int cx = px < x + r ? x + r : px >= x + w - r ? x + w - r - 1 : px;
+-	int cy = py < y + r ? y + r : py >= y + h - r ? y + h - r - 1 : py;
+-	return (px - cx) * (px - cx) + (py - cy) * (py - cy) <= r * r;
+-}
+-
+-// The color at one point of the 1024 grid, or -1 outside the hexagon
+-static int mark_color(int X, int Y, bool mono, bool small)
+-{
+-	color_t ink = ui_col.fg, paper = ui_col.bg;
+-	int ax = X > 512 ? X - 512 : 512 - X, ay = Y > 512 ? Y - 512 : 512 - Y;
+-	if (ay * 1000 + ax * 577 > 482000 || ax > 417)
+-		return -1;
+-	// Radio: antenna and side knob, body, display, speaker slits and the key
+-	color_t body = mono ? paper : CREAM, det = mono ? ink : BROWN, scr = mono ? ink : AMBER;
+-	if (in_rrect(X, Y, 434, 193, 37, 311, 18) || in_rrect(X, Y, 553, 441, 46, 74, 14) || in_rrect(X, Y, 397, 482, 230, 370, 46)) {
+-		if (in_rrect(X, Y, 448, 532, 129, 63, 7))
+-			return scr;
+-		if (in_rrect(X, Y, 436, 519, 152, 89, 11))
+-			return det;
+-		for (int i = 0; i < 3; i++)
+-			if (in_rrect(X, Y, 436, 652 + 37 * i, 152, 15, 7))
+-				return det;
+-		if ((X - 512) * (X - 512) + (Y - 800) * (Y - 800) <= 23 * 23)
+-			return det;
+-		return body;
+-	}
+-	// Signal arcs, within 42 degrees of horizontal either side of the antenna, centered 452,286
+-	static const short ring[2][3][2] = { { { 76, 22 }, { 122, 20 }, { 168, 18 } }, { { 120, 60 }, { 0, 0 }, { 0, 0 } } };
+-	int dx = X - 452, dy = Y - 286, d2 = dx * dx + dy * dy, ady = dy < 0 ? -dy : dy, adx = dx < 0 ? -dx : dx;
+-	if (ady * 100 <= adx * 90) {
+-		for (int i = 0; i < 3; i++) {
+-			int r = ring[small][i][0], hw = ring[small][i][1] / 2;
+-			if (r && d2 >= (r - hw) * (r - hw) && d2 <= (r + hw) * (r + hw))
+-				return mono ? paper : PEACH;
++// The mark: the HX logo, white on black as two outlines on the 362 x 297 grid of the original drawing, so it
++// scales to every display class with no bitmap. Its box is 302 x 212 from 39,33
++static const short outline_h[][2] = { { 39, 41 }, { 84, 79 }, { 84, 110 }, { 182, 110 }, { 182, 33 }, { 229, 71 }, { 229, 146 },
++	{ 182, 187 }, { 182, 149 }, { 84, 149 }, { 84, 201 }, { 39, 236 } };
++static const short outline_x[][2] = { { 291, 108 }, { 341, 108 }, { 265, 174 }, { 340, 245 }, { 284, 245 }, { 237, 198 },
++	{ 184, 245 }, { 132, 245 } };
++#define SPLASH_INK (gfx_bpp() == 1 ? ui_col.fg : RGB565(255, 255, 255))	// white on black in every theme
++#define MARK_W 302
++#define MARK_H 212
++
++// Adds how much of each pixel lies inside the outline on one line through it, 16 for all. y: the line in 1/256 of the grid
++static void mark_line(const short (*p)[2], int n, int y, int w, uint8_t *cover)
++{
++	int cross[6], count = 0;
++	for (int i = 0; i < n; i++) {
++		const short *a = p[i], *b = p[(i + 1) % n];
++		int ay = (a[1] - 33) * 256, by = (b[1] - 33) * 256;
++		if ((ay <= y) == (by <= y) || count == 6)
++			continue;
++		int x = (a[0] - 39) * 256 + (b[0] - a[0]) * 256 / (b[1] - a[1]) * (y - ay) / 256;
++		x = x * w / (MARK_W * 16);	// pixels in 1/16
++		int at = count++;
++		for (; at > 0 && cross[at - 1] > x; at--)
++			cross[at] = cross[at - 1];
++		cross[at] = x;
++	}
++	for (int i = 0; i + 1 < count; i += 2)
++		for (int px = cross[i] / 16; px <= cross[i + 1] / 16 && px < w; px++) {
++			int from = cross[i] > px * 16 ? cross[i] : px * 16;
++			int to = cross[i + 1] < px * 16 + 16 ? cross[i + 1] : px * 16 + 16;
++			if (px >= 0 && to > from)
++				cover[px] = (uint8_t)(cover[px] + to - from);
+ 		}
+-	}
+-	if (mono)
+-		return ink;
+-	// Skyline: a sawtooth roof, two chimneys, in a darker orange than the hexagon
+-	if (X >= 30 && X < 994) {
+-		int roof = 490 - 120 * ((X - 30) % 241) / 241;
+-		if (Y >= roof || (X >= 678 && X < 762 && Y >= 230 && Y < 260) || (X >= 690 && X < 750 && Y >= 250) ||
+-		    (X >= 223 && X < 267 && Y >= 270))
+-			return SKY;
+-	}
+-	return ORANGE;
+ }
+ 
+-// r = the hexagon's radius in pixels (the mark is 1.73 r wide and 2 r tall), centered on cx, cy
+-static void draw_mark(int cx, int cy, int r)
+-{
+-	bool mono = gfx_bpp() == 1, small = mono && r < 26;
+-	for (int dy = -r; dy < r; dy++) {
+-		for (int dx = -r; dx < r; dx++) {
+-			int c = mark_color(512 + (2 * dx + 1) * 241 / r, 512 + (2 * dy + 1) * 241 / r, mono, small);
+-			if (c >= 0)
+-				gfx_pixel(cx + dx, cy + dy, (color_t)c);
++// w wide and MARK_H / MARK_W of that tall, centered on cx, cy; smooth edges where the panel has grays
++static void draw_mark(int cx, int cy, int w)
++{
++	static const color_t gray[5] = { 0, RGB565(64, 64, 64), RGB565(128, 128, 128), RGB565(192, 192, 192), RGB565(255, 255, 255) };
++	uint8_t cover[256];
++	if (w > (int)sizeof cover)
++		w = (int)sizeof cover;
++	int h = w * MARK_H / MARK_W;
++	for (int y = 0; y < h; y++) {
++		memset(cover, 0, sizeof cover);
++		for (int i = 0; i < 4; i++) {
++			int line = (8 * y + 2 * i + 1) * MARK_H * 32 / h;
++			mark_line(outline_h, sizeof outline_h / sizeof outline_h[0], line, w, cover);
++			mark_line(outline_x, sizeof outline_x / sizeof outline_x[0], line, w, cover);
++		}
++		for (int x = 0; x < w; x++) {
++			int q = (cover[x] + 8) / 16;
++			if (gfx_bpp() == 1 ? q >= 2 : q > 0)
++				gfx_pixel(cx - w / 2 + x, cy - h / 2 + y, gfx_bpp() == 1 ? ui_col.fg : gray[q > 4 ? 4 : q]);
+ 		}
+ 	}
+ }
+ 
+-// The wordmark: "Radio" in the accent color, "Foundry" in the text color, centered; returns its height
++// The wordmark: the owner's name, centered; returns its height
+ static int draw_wordmark(const font_t *f, int y)
+ {
+-	int w1 = gfx_text_width(f, "Radio") + 1, w = w1 + gfx_text_width(f, "Foundry");
+-	int x = (gfx_width() - w) / 2;
+-	gfx_text(f, x, y, "Radio", gfx_bpp() == 1 ? ui_col.fg : AMBER);
+-	gfx_text(f, x + w1, y, "Foundry", ui_col.fg);
++	gfx_text(f, (gfx_width() - gfx_text_width(f, FIRMWARE_OWNER)) / 2, y, FIRMWARE_OWNER, SPLASH_INK);
+ 	return f->h;
+ }
+ 
+@@ -1508,6 +1434,16 @@ static bool draw_user_image(void)
+ }
+ #endif
+ 
++void ui_draw_logo(void)
++{
++	int w = gfx_width(), h = gfx_height();
++	int mark = w * MARK_W / 362;			// the margins of the original drawing
++	if (mark * MARK_H / MARK_W > h - 4)
++		mark = (h - 4) * MARK_W / MARK_H;
++	gfx_clear(gfx_bpp() == 1 ? ui_col.bg : 0);
++	draw_mark(w / 2, h / 2, mark);
++}
++
+ void ui_draw_user_splash(const char *board_name, const char *version, const char *line1, const char *line2)
+ {
+ #if CONFIG_SPLASH_IMAGE
+@@ -1519,13 +1455,6 @@ void ui_draw_user_splash(const char *board_name, const char *version, const char
+ 
+ void ui_draw_builtin_splash(const char *board_name, const char *version, const char *line1, const char *line2)
+ {
+-#if CONFIG_UI_KAWAII
+-	// Use the same built-in photo at startup and on entry to the PC loader in every Home style.
+-	if (ui_style_available()) {
+-		kawaii_boot(board_name, version, line1, line2);
+-		return;
+-	}
+-#endif
+ 	ui_draw_splash(board_name, version, line1, line2);
+ }
+ 
+@@ -1533,9 +1462,9 @@ void ui_draw_splash(const char *board_name, const char *version, const char *lin
+ {
+ 	int w = gfx_width(), h = gfx_height();
+ 	const ui_layout_t *L = &ui_layout;
+-	gfx_clear(ui_col.bg);
++	gfx_clear(gfx_bpp() == 1 ? ui_col.bg : 0);
+ 
+-	const char *word = "RadioFoundry";
++	const char *word = FIRMWARE_OWNER;
+ 	const font_t *wf = gfx_text_width(L->large, word) <= w - 4 ? L->large :
+ 		gfx_text_width(L->medium, word) <= w - 4 ? L->medium : L->small;
+ 	// The owner's lines (the CPS boot text): as large as fits, never dropped
+@@ -1598,30 +1527,29 @@ void ui_draw_splash(const char *board_name, const char *version, const char *lin
+ 	if (y < 0)
+ 		y = 0;
+ 	if (mark) {
+-		draw_mark(w / 2, y + r, r);
++		draw_mark(w / 2, y + r, 2 * r * MARK_W / MARK_H);
+ 		y += mark_h + gap;
+ 	}
+ 	if (side_r > 0) {
+ 		int sw = side_w, ww = gfx_text_width(wf, word);
+ 		int x0 = (w - sw - ww) / 2, row_h = 2 * side_r > wf->h ? 2 * side_r : wf->h;
+-		draw_mark(x0 + (sw - 4) / 2, y + row_h / 2, side_r);
+-		gfx_text(wf, x0 + sw, y + (row_h - wf->h) / 2, "Radio", gfx_bpp() == 1 ? ui_col.fg : AMBER);
+-		gfx_text(wf, x0 + sw + gfx_text_width(wf, "Radio") + 1, y + (row_h - wf->h) / 2, "Foundry", ui_col.fg);
++		draw_mark(x0 + (sw - 4) / 2, y + row_h / 2, sw - 4);
++		gfx_text(wf, x0 + sw, y + (row_h - wf->h) / 2, word, SPLASH_INK);
+ 		y += row_h;
+ 	} else
+ 		y += draw_wordmark(wf, y);
+-	gfx_hline(w / 2 - w / 6, y + gap / 2, w / 3, gfx_bpp() == 1 ? ui_col.fg : ORANGE);
++	gfx_hline(w / 2 - w / 6, y + gap / 2, w / 3, SPLASH_INK);
+ 	y += gap;
+ 	if (n_lines > 0) {
+ 		y += gap;
+ 		for (int i = 0; i < 2; i++) {
+ 			if (lines[i][0] == '\0')
+ 				continue;
+-			gfx_text(lf, (w - gfx_text_width(lf, lines[i])) / 2, y, lines[i], ui_col.fg);
++			gfx_text(lf, (w - gfx_text_width(lf, lines[i])) / 2, y, lines[i], SPLASH_INK);
+ 			y += lf->h;
+ 		}
+ 	}
+-	gfx_text(ff, (w - gfx_text_width(ff, foot)) / 2, foot_y, foot, ui_col.dim);
++	gfx_text(ff, (w - gfx_text_width(ff, foot)) / 2, foot_y, foot, gfx_bpp() == 1 ? ui_col.dim : RGB565(128, 128, 128));
+ }
+ 
+ // --- Home ---
+diff --git a/core/ui/ui_screens.h b/core/ui/ui_screens.h
+index 75b71bce83a2d132a83bee05b95e69a0d3680133..704fe7549536e48df1426b6fc08e758e1f794695 100644
+--- a/core/ui/ui_screens.h
++++ b/core/ui/ui_screens.h
+@@ -254,6 +254,8 @@ void ui_layout_init(void);
+ extern uint32_t ui_strip_draws;
+ // Hint rows drawn (keys or a toast): a frame that drew one left the row free of the screen's own content
+ extern uint32_t ui_hint_draws;
++// Whose version of the firmware this is: the startup screen and About show it, above the original authors
++#define FIRMWARE_OWNER "Tyrell"
+ int ui_draw_top(const radio_view_t *v, const ui_state_t *s, const char *prefix, const char *name);
+ void ui_draw_title(const font_t *f, int x, int y, int max_w, const char *prefix, const char *name, color_t c);
+ void ui_draw_hint(const char *text, bool toast);
+@@ -305,6 +307,7 @@ int ui_list_rows(const ui_list_t *l);
+ bool ui_list_body_fits(const ui_state_t *s, const ui_list_t *l);
+ 
+ // The boot screen: the mark, the name, the owner's two boot text lines (empty: left out), board and version
++void ui_draw_logo(void);	// the start screen: the logo alone
+ void ui_draw_splash(const char *board_name, const char *version, const char *line1, const char *line2);
+ // Built-in artwork only. The loader must keep both status lines visible and avoid codeplug reads.
+ void ui_draw_builtin_splash(const char *board_name, const char *version, const char *line1, const char *line2);
+diff --git a/hal/hal_afsk.h b/hal/hal_afsk.h
+index 140ac0447c77aab7dc4676292b47a41f201eff71..1faf564ae99ca1d444d6ac78749292a1c0aeffdf 100644
+--- a/hal/hal_afsk.h
++++ b/hal/hal_afsk.h
+@@ -16,6 +16,7 @@
+ #ifndef HAL_AFSK_H
+ #define HAL_AFSK_H
+ 
++#include <stddef.h>
+ #include <stdint.h>
+ #include <stdbool.h>
+ 
+@@ -40,6 +41,10 @@ typedef struct {
+ 	// Optional loss notification. True discards queued PCM and acknowledges a discontinuity; the consumer must
+ 	// reset partial symbols before reading again. Check before and after each read to catch an interrupt overrun.
+ 	bool (*rx_discontinuity)(void);
++
++	// Optional: any sound in place of tones. read gives the next samples at 8 kHz (full scale 32767), fewer than max at
++	// the end, and is called from an interrupt. level, tx_busy and tx_stop as for tx_start
++	bool (*tx_pcm)(size_t (*read)(int16_t *out, size_t max), uint8_t level);
+ } hal_afsk_t;
+ 
+ #endif
+diff --git a/platform/hrc7000/hrc_afsk.c b/platform/hrc7000/hrc_afsk.c
+index 55fce4d9e965ea6d047a1b6e9e6a6191f0186b17..94f6420ebb1a43cf03856e778f03a6fe6ffb0c5e 100644
+--- a/platform/hrc7000/hrc_afsk.c
++++ b/platform/hrc7000/hrc_afsk.c
+@@ -110,6 +110,7 @@ static size_t tx_mod_data(int16_t *out, size_t max)
+ 	return n;
+ }
+ static bool routed;
++static size_t (*tx_read)(int16_t *out, size_t max);	// tx_pcm: the sound to send; NULL: tones
+ static bool done;
+ static uint8_t drain;
+ static bool irq_set;
+@@ -126,13 +127,16 @@ static void fill(void)
+ 			if (done) {
+ 				return;
+ 			}
+-			size_t n = (tx_baud_x100 == 120000u)
++			size_t n = tx_read != NULL ? tx_read(chunk, C7_PROMPT_CHUNK) : (tx_baud_x100 == 120000u)
+ 					? afsk_mod_fsk(&mod, tones, nbits, amp, mark_hz, space_hz, chunk, C7_PROMPT_CHUNK)
+ 					: tx_mod_data(chunk, C7_PROMPT_CHUNK);
+ 			if (n == 0) {
+ 				done = true;
+ 				return;
+ 			}
++			for (size_t i = 0; tx_read != NULL && i < n; i++) {
++				chunk[i] = (int16_t)((int32_t)chunk[i] * amp / 32767);
++			}
+ 			for (size_t i = n; i < C7_PROMPT_CHUNK; i++) {
+ 				chunk[i] = 0;
+ 			}
+@@ -175,6 +179,23 @@ static bool route(bool on)
+ 	return true;
+ }
+ 
++// Everything is set up but the loudness: play
++static void tx_go(int32_t a)
++{
++	amp = (int16_t)(a > 32000 ? 32000 : a);
++	done = false;
++	pending = false;
++	drain = 0;
++	if (!irq_set) {
++		hrc_irq_register(IRQ_TIMER4, tick);
++		hrc_irq_enable(IRQ_TIMER4, true);
++		irq_set = true;
++	}
++	fill();
++	busy = true;
++	hrc_timer_periodic(TIMER_AFSK, TICK_US);
++}
++
+ static bool tx_start(const uint8_t *t, uint16_t n, uint16_t baud, uint16_t mark, uint16_t space, uint8_t level)
+ {
+ 	// Allowed: APRS/MDC-1200 (1200 baud), RTTY FSK (45/50/100 baud), BPSK (31/63/125 baud, mark==space)
+@@ -200,21 +221,21 @@ static bool tx_start(const uint8_t *t, uint16_t n, uint16_t baud, uint16_t mark,
+ 	tx_last_bit = 0xFFFFFFFFu;
+ 	tx_psk_flip = false;
+ 	int32_t a = (int32_t)level * hooks->amp_per_level;
+-	amp = (int16_t)(a > 32000 ? 32000 : a);
+ 	afsk_mod_init(&mod, 8000u);
+ 	if (space == AFSK_SPACE_HZ)
+ 		afsk_mod_mark_gain(&mod, hooks->mark_q12);	// (MDC-1200's 1800 Hz space: not measured, left alone)
+-	done = false;
+-	pending = false;
+-	drain = 0;
+-	if (!irq_set) {
+-		hrc_irq_register(IRQ_TIMER4, tick);
+-		hrc_irq_enable(IRQ_TIMER4, true);
+-		irq_set = true;
++	tx_read = NULL;
++	tx_go(a);
++	return true;
++}
++
++static bool tx_pcm(size_t (*read)(int16_t *out, size_t max), uint8_t level)
++{
++	if (modem == NULL || read == NULL || busy || !route(true)) {
++		return false;
+ 	}
+-	fill();
+-	busy = true;
+-	hrc_timer_periodic(TIMER_AFSK, TICK_US);
++	tx_read = read;
++	tx_go((int32_t)level * hooks->amp_per_level);
+ 	return true;
+ }
+ 
+@@ -272,6 +293,7 @@ const hal_afsk_t hrc_afsk = {
+ 	.tx_start = tx_start,
+ 	.tx_busy = tx_busy,
+ 	.tx_stop = tx_stop,
++	.tx_pcm = tx_pcm,
+ #endif
+ #if (CONFIG_APRS_RX || CONFIG_CW) && CONFIG_DMR
+ 	.rx_rate_hz = HRC7000_FM_RX_RATE,
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index 5a0e24baa8fb0e42988eb48740acf970964a270e..8daaf0a8517443124141e6be18c51da645b3f76d 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -374,7 +374,7 @@ T3RADIO := $(CORE)/radio/radio_trunk.c $(CORE)/radio/radio_trunk_cp.c $(CORE)/co
+            $(CORE)/dmr/trunk/t3_ms.c $(CORE)/dmr/trunk/t3_pdu.c $(CORE)/dmr/trunk/t3_sys.c \
+            $(CORE)/dmr/trunk/t3_plan.c sim/codeplug_copy_stub.c
+ # With the DMR call stack, the AMBE voice glue and the simulated modem behind board.dmr
+-RFEAT   := $(CORE)/radio/scan.c $(CORE)/radio/beep.c $(CORE)/radio/sigtone.c $(CORE)/radio/battery.c $(CORE)/radio/roam.c $(CORE)/radio/radio_am.c $(CORE)/radio/radio_bcast.c \
++RFEAT   := $(CORE)/radio/airpic.c $(CORE)/radio/scan.c $(CORE)/radio/beep.c $(CORE)/radio/sigtone.c $(CORE)/radio/battery.c $(CORE)/radio/roam.c $(CORE)/radio/radio_am.c $(CORE)/radio/radio_bcast.c \
+            $(CORE)/radio/vibe.c $(CORE)/radio/mic_gain.c $(CORE)/radio/ref_trim.c $(CORE)/radio/pa_keyup.c $(CORE)/codeplug/codeplug_talk.c $(CORE)/codeplug/zone_shift.c \
+            $(CORE)/codeplug/zone_settle.c \
+            $(CORE)/radio/radio_sfr.c $(CORE)/radio/radio_cwid.c $(CORE)/radio/tx_limit.c $(T3RADIO)
+@@ -893,7 +893,7 @@ UIAPP   := $(UI) $(CORE)/ui/ui_app.c $(CORE)/ui/ui_menus.c $(CORE)/ui/ui_find.c
+            $(CORE)/radio/radio_bcast.c sim/ui_sim.c sim/ui_png.c
+ # The About page's data header, as the firmware build makes it (tools/gen_about.py; the STM32F4 list stands in)
+ ABOUT_H := out/gen/rfoundry_about.h
+-UIAPP += $(CORE)/radio/freq_copy.c
++UIAPP += $(CORE)/radio/freq_copy.c $(CORE)/radio/airpic.c
+ $(shell python3 $(ROOT)/tools/gen_about.py $(ROOT)/AUTHORS $(ROOT)/platform/stm32f4/THIRD_PARTY $(ABOUT_H) >/dev/null)
+ UIFLAGS := -std=gnu99 -Wall -Wextra -Wno-unused-parameter -Wshadow -g $(COVFLAGS) $(SANFLAGS) -I$(CORE) -I$(ROOT)/hal -I. -Iout/gen \
+            '-DGFX_FB_BYTES=(320u*320u*2u)' -DGFX_MAX_ROWS=320 -DCONFIG_FONT_XL=1 -DFONT_BOTH -DGFX_INDEXED=1 -DGFX_FIT_TRACE
+@@ -911,6 +911,12 @@ run-utm: utmTest
+ .PHONY: run-utm
+ 
+ # Explicit target: built after the optional radio API patches are loaded, without RF hardware.
++uiExplorerTest: uiExplorerTest.c $(UIDEPS) $(CORE)/ui/explorer_ui.inc
++	$(CC) $(UIFLAGS) -DCONFIG_RTC=1 -DCONFIG_MONITOR_SCAN=1 -DCONFIG_CW=1 -DCONFIG_P25=1 -DCONFIG_NXDN=1 -DCONFIG_YSF=1 \
++		-o $@ uiExplorerTest.c $(UIAPP) -lz -lm
++uiExplorerTestCat: uiExplorerTest.c $(UIDEPS) $(CORE)/ui/explorer_ui.inc
++	$(CC) $(UIFLAGS) -DCONFIG_RTC=1 -DCONFIG_UI_KAWAII=1 -DCONFIG_FONT_AA=1 -DCONFIG_FONT_BIG=1 -DCONFIG_RSSI_GRAPH=1 -DCONFIG_MONITOR_SCAN=1 -DCONFIG_CW=1 -DCONFIG_P25=1 -DCONFIG_NXDN=1 -DCONFIG_YSF=1 \
++		-o $@ uiExplorerTest.c $(UIAPP) -lz -lm
+ uiSignalToolsTest: UIFLAGS += -DCONFIG_DTMF_MEMORY=1
+ uiSignalToolsTest: uiSignalToolsTest.c $(UIDEPS)
+ 	$(CC) $(UIFLAGS) -DCONFIG_MONITOR_SCAN=1 -DCONFIG_CW=1 -DCONFIG_P25=1 -DCONFIG_NXDN=1 -DCONFIG_YSF=1 \
+diff --git a/tests/host/cwRequestTest.py b/tests/host/cwRequestTest.py
+index 93f8d79c952e96e41dd836dbbaef71a43ad0e41e..8f31307a569a343c8435348501fd96227efe6b4d 100644
+--- a/tests/host/cwRequestTest.py
++++ b/tests/host/cwRequestTest.py
+@@ -70,7 +70,12 @@ int main(void)
+         CW_RX_DTMF_START, CW_RX_RTTY_START, CW_RX_PSK_START, CW_RX_VIS_START,
+         CW_RX_AUDIO_FFT_START,
+         CW_RX_PAGING_ALPHA, CW_RX_PAGING_NUMERIC,
++        CW_SEND_DAISY, CW_SEND_DAISY_ALL, CW_PLAY_DAISY, CW_PLAY_DAISY_ALL,
++        CW_SEND_PICTURE, CW_SEND_PICTURE + 1, CW_SEND_PICTURE + 2, CW_SEND_PICTURE + 3,
++        CW_PLAY_PICTURE, CW_PLAY_PICTURE + 1, CW_PLAY_PICTURE + 2, CW_PLAY_PICTURE + 3,
+     };
++    // Every command but the two with text is in the list: a new one must be added here too
++    CHECK(sizeof(commands) == CW_ACTIONS - 2u);
+     static unsigned queue_token;
+     requests = &queue_token;
+     for (unsigned i = 0; i < sizeof(commands); i++) {
+@@ -89,6 +94,7 @@ int main(void)
+     unsigned before = sends;
+     radio_req_cw(CW_PREVIEW_TEXT, 20, 700);
+     radio_req_cw(CW_SEND_TEXT, 20, 700);
++    radio_req_cw(CW_ACTIONS, 20, 700);
+     radio_req_cw(UINT8_MAX, 20, 700);
+     CHECK(sends == before);
+ 
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index ed5699842d9b5c6467c59744620b093182138fae..c0c12fce0be9514f532dcbb85c5b972c205f1b02 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -304,7 +304,19 @@ static bool afsk_tx_start(const uint8_t *tones, uint16_t nbits, uint16_t baud, u
+ static bool afsk_tx_busy(void) { return false; }
+ static void afsk_tx_stop(void) {}
+ #endif
++static size_t (*sent_read)(int16_t *out, size_t max);	// the sound given to the transmitter, played by the test
++static bool sent_refuse;
++static bool afsk_tx_pcm(size_t (*read)(int16_t *out, size_t max), uint8_t level)
++{
++	CHECK(read && level && level <= 50u && hw.keyed);
++	sent_read = read;
++#if CONFIG_CW && !CONFIG_APRS
++	signal_busy = !sent_refuse;
++#endif
++	return !sent_refuse;
++}
+ static const hal_afsk_t fake_afsk = {
++	.tx_pcm = afsk_tx_pcm,
+ #if (CONFIG_CW && !CONFIG_APRS) || (CONFIG_APRS_AFSK && CONFIG_APRS_DMR && CONFIG_P25 && CONFIG_NXDN && CONFIG_YSF)
+ 	.tx_start = afsk_tx_start, .tx_busy = afsk_tx_busy, .tx_stop = afsk_tx_stop,
+ #endif
+@@ -15144,6 +15156,121 @@ static void test_centered_rf(void)
+     CHECK(!scan_hw_rx_only && hw.rx_hz==center && !sm.view.monitor_scan.spectrum_only);
+ }
+ 
++static void test_explorer(void)
++{
++	setup_codeplug(); start();
++	uint32_t saved = hw.rx_hz;
++	struct mc_cfg cfg = { .lo = 144000000, .hi = 146000000, .step = 12500, .threshold = -110, .filter = MC_ANALOG,
++		.spectrum_only = true, .band = true };
++	const radio_monitor_view_t *v = &sm.view.monitor_scan;
++	// Refused without touching the receiver: too many steps, off the raster, outside the bands
++	struct mc_cfg bad = cfg;
++	bad.lo = 136000000; bad.hi = 174000000; CHECK(!radio_sm_monitor_start(&sm, &bad, now));
++	bad = cfg; bad.hi += 100; CHECK(!radio_sm_monitor_start(&sm, &bad, now));
++	bad = cfg; bad.lo = 1000000; CHECK(!radio_sm_monitor_start(&sm, &bad, now));
++	CHECK(hw.rx_hz == saved && !scan_hw_rx_only);
++
++	// Quiet band: the rows show the noise, and nothing counts as heard
++	hw.st.noise = 255; hw.st.rssi_dbm = -100;
++	CHECK(radio_sm_monitor_start(&sm, &cfg, now));
++	CHECK(v->band && !v->hopping && v->spectrum_first == cfg.lo && v->spectrum_step == 12500 && scan_hw_rx_only);
++	uint32_t seen = v->sweep_seq, last = 0;
++	unsigned wraps = 0, opened = 0, skipped = 0;
++	for (unsigned t = 0; t < 14000; t += 10) {
++		run(10);
++		for (; seen != v->sweep_seq; ++seen) {
++			const radio_sweep_t *r = &v->sweep[seen % RADIO_SWEEP_RING];
++			opened += r->open;
++			if (seen != v->sweep_base) {
++				wraps += r->at < last;
++				skipped += r->at != (last + 1u) % 161u;
++			}
++			last = r->at;
++			CHECK(r->dbm == -100);
++		}
++	}
++	// Every frequency once a sweep, in order
++	CHECK(seen - v->sweep_base >= 14000u / 50u);	// quick, though the noise is above the threshold
++	CHECK(wraps >= 1 && !opened && !skipped && v->state != MC_HELD);
++
++	// One carrier: only its exact frequency is open, at its level
++	const uint32_t carrier = 145512500;
++	const unsigned at = (carrier - cfg.lo) / cfg.step;
++	bool wrong = false;
++	for (unsigned t = 0; t < 24000; t += 10) {
++		bool on = hw.rx_hz == carrier;
++		hw.st.noise = on ? 0 : 255;
++		hw.st.rssi_dbm = on ? -60 : -118;
++		run(10);
++		for (; seen != v->sweep_seq; ++seen) {
++			const radio_sweep_t *r = &v->sweep[seen % RADIO_SWEEP_RING];
++			opened += r->open;
++			wrong |= r->open != (r->at == at) || (r->open && r->dbm != -60);
++		}
++	}
++	CHECK(opened >= 2 && !wrong);
++
++	// Listen: stays there with the speaker open; PTT and the Monitor key change nothing
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_LISTEN | (int32_t)(at << 8));
++	CHECK(hw.rx_hz == carrier && v->manual_audio && v->sweep_hz == carrier && hw.audio);
++	run(3000);
++	CHECK(hw.rx_hz == carrier);
++	req(RREQ_MONITOR, 1); req(RREQ_MONITOR, 0);
++	CHECK(v->manual_audio);
++	req(RREQ_PTT, 1); run(100); req(RREQ_PTT, 0);
++	CHECK(!hw.keyed && hw.tx_calls == 0);
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_LISTEN | (200 << 8));	// past the end
++	CHECK(hw.rx_hz == carrier && v->manual_audio);
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_RESUME);
++	CHECK(!v->manual_audio && !hw.audio && hw.rx_hz == carrier + 12500u);
++	// Another band without letting go of the receiver, while listening
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_LISTEN | (3 << 8));
++	cfg.lo = 446006250; cfg.hi = 446193750;
++	uint32_t base = v->sweep_base;
++	CHECK(radio_sm_monitor_start(&sm, &cfg, now));
++	CHECK(v->sweep_base != base && v->sweep_base == v->sweep_seq && !v->manual_audio && scan_hw_rx_only && hw.rx_hz == cfg.lo);
++	run(2000);
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_STOP);
++	CHECK(hw.rx_hz == saved && !scan_hw_rx_only && !v->band && hw.tx_calls == 0);
++	// Signal hunter: ten levels a second on one frequency, the strongest of each, and beeps that follow it
++	cfg.lo = 145500000; cfg.hi = 145525000;
++	hw.st.noise = 255; hw.st.rssi_dbm = -120;
++	CHECK(radio_sm_monitor_start(&sm, &cfg, now));
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_LISTEN | (RADIO_HUNT_BEEPS << 24));
++	CHECK(hw.rx_hz == 145500000 && v->manual_audio && !hw.audio && scan_hw_rx_only);
++	uint32_t levels = v->sweep_seq, beats = sm.hunt_beats;
++	run(5000);
++	CHECK(v->sweep_seq - levels >= 48 && v->sweep_seq - levels <= 51 && v->rssi_dbm == -120);
++	CHECK(sm.hunt_beats - beats == 4);
++	hw.st.noise = 0; hw.st.rssi_dbm = -45;
++	run(200);
++	beats = sm.hunt_beats;
++	run(3000);
++	CHECK(sm.hunt_beats - beats >= 19 && sm.hunt_beats - beats <= 21);
++	const radio_sweep_t *level = &v->sweep[(v->sweep_seq - 1u) % RADIO_SWEEP_RING];
++	CHECK(level->open && level->dbm == -45 && level->at == 0);
++	for (unsigned i = 0; i < 30; ++i) {	// half of the time off the air, as a DMR handheld
++		hw.st.rssi_dbm = i & 1u ? -120 : -70;
++		run(30);
++	}
++	CHECK(v->rssi_dbm == -70);
++	req(RREQ_PTT, 1); run(100); req(RREQ_PTT, 0);
++	CHECK(!hw.keyed && hw.tx_calls == 0);
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_LISTEN | (2 << 8) | (RADIO_HUNT_SPEAKER << 24));	// aside, speaker on
++	beats = sm.hunt_beats;
++	run(2000);
++	CHECK(hw.rx_hz == 145525000 && hw.audio && sm.hunt_beats == beats);
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_LISTEN | (2 << 8) | (RADIO_HUNT_SILENT << 24));
++	run(2000);
++	CHECK(!hw.audio && sm.hunt_beats == beats);
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_STOP);
++	run(2000);
++	CHECK(hw.rx_hz == saved && !scan_hw_rx_only && sm.hunt_beats == beats && hw.tx_calls == 0);
++	// The hopper needs the broadcast band
++	cfg.hop_ms = 200;
++	CHECK(!radio_sm_monitor_start(&sm, &cfg, now) && !scan_hw_rx_only);
++}
++
+ static void test_monitor_scan(void)
+ {
+ 	setup_codeplug();
+@@ -15797,6 +15924,279 @@ static void test_cw_rf(void)
+ }
+ #endif
+ 
++#if CONFIG_CW && CONFIG_MONITOR_SCAN
++#include <math.h>
++#include "radio/daisy.h"
++#include "radio/airpic.h"
++static uint32_t daisy_home;
++static void daisy_start(const char *call)
++{
++	setup_codeplug();
++	cp_radio_name = call;
++	start();
++	sm.set.talk_permit = false;
++	rx_signal(90, false);
++	run(200);
++	daisy_home = hw.rx_hz;
++	memset(&tone, 0, sizeof tone);
++}
++
++static void daisy_ask(uint32_t hz, uint8_t action)
++{
++	uint32_t arg = daisy_arg(hz);
++	req(RREQ_CW_TOOL, (int32_t)cw_control_arg((uint8_t)arg, (uint16_t)(arg >> 8), action));
++}
++
++static bool daisy_back(void)
++{
++	return !hw.keyed && !sm.view.cw.rf_tx && !sm.view.cw.daisy && !sm.daisy_end && hw.rx_hz == daisy_home &&
++		sm.view.ch.rx_hz == daisy_home;
++}
++
++static void daisy_refused(uint32_t hz, uint8_t why)
++{
++	uint32_t calls = hw.tx_calls;
++	daisy_ask(hz, CW_SEND_DAISY);
++	run(DAISY_LISTEN_MS + 200u);
++	CHECK(sm.view.cw.refused && sm.view.cw.tx_deny == why && daisy_back() && hw.tx_calls == calls);
++}
++
++static void test_daisy(void)
++{
++	unsigned beats = 0;
++	for (unsigned i = 0; i < DAISY_ALL; ++i) {
++		CHECK(daisy_notes[i].pitch < DY_PITCHES && daisy_notes[i].beats);
++		beats += daisy_notes[i].beats;
++	}
++	CHECK(beats == 96);
++	CHECK(daisy_call("N0CALL") && daisy_call("N0CALL/P") && !daisy_call("") && !daisy_call("TYRELL") && !daisy_call("DM-32UV") && !daisy_call("n0call"));
++	CHECK(!daisy_band(144000000) && daisy_band(145500000) && !daisy_band(146000000));
++	CHECK(!daisy_band(430000000) && daisy_band(433500000) && !daisy_band(440000000) && !daisy_band(446006250));
++
++	for (unsigned all = 0; all < 2; ++all) {
++		daisy_start("N0CALL");
++		daisy_ask(145512500, all ? CW_SEND_DAISY_ALL : CW_SEND_DAISY);
++		CHECK(sm.view.cw.daisy && !hw.keyed && hw.rx_hz == 145512500);		// listens first
++		run(DAISY_LISTEN_MS - 50u);
++		CHECK(!hw.keyed);
++		for (unsigned i = 0; i < 100u && !hw.keyed; ++i)
++			run(5);
++		CHECK(sm.view.cw.rf_tx && hw.keyed && hw.tx_hz == 145512500 && !tone.down && hw.tx_tone.type == 0);
++		uint32_t t0 = now;
++		unsigned heard = 0, count = all ? DAISY_ALL : DAISY_SHORT;
++		bool was = false;
++		while (sm.daisy_end && now - t0 < 60000u) {
++			run(5);
++			if (tone.down && !was && heard < count) {
++				CHECK(tone.hz == daisy_hz[daisy_notes[heard].pitch]);
++				heard++;
++			}
++			was = tone.down;
++		}
++		uint32_t took = now - t0, want = 300u + (all ? 96u : 24u) * DAISY_BEAT_MS;
++		CHECK(heard == count && took >= want && took < want + 100u);
++		CHECK(hw.keyed && sm.view.cw.rf_tx && tone.hz == 700);	// the callsign follows, still in the same over
++		uint32_t before = tone.changes;
++		run(9000);
++		CHECK(tone.changes > before + 20u);
++		CHECK(daisy_back() && hw.tx_calls == 1);
++	}
++
++	// Any stop ends the carrier at once, and nothing resumes
++	for (unsigned how = 0; how < 5; ++how) {
++		daisy_start("N0CALL");
++		daisy_ask(433500000, CW_SEND_DAISY_ALL);
++		run(how == 3 ? 200 : 2500);
++		CHECK(hw.keyed == (how != 3) && sm.view.cw.daisy);
++		if (how == 0 || how == 3) {
++			req(RREQ_CW_TOOL, CW_CANCEL);
++		} else if (how == 1) {
++			req(RREQ_PTT, 1);
++			req(RREQ_PTT, 0);
++		} else if (how == 2) {
++			sm.view.tot_s = 3;
++			run(1200);
++		} else {
++			sm.set.tx_inhibit = true;
++			run(50);
++		}
++		CHECK(daisy_back());
++		run(3000);
++		CHECK(!hw.keyed && hw.tx_calls == (how != 3 ? 1u : 0u));
++	}
++
++	// From a receive-only channel it still works: the frequency is Daisy's own
++	daisy_start("N0CALL");
++	sm.view.ch.rx_only = true;
++	daisy_ask(145512500, CW_SEND_DAISY);
++	run(1000);
++	CHECK(hw.keyed && hw.tx_hz == 145512500);
++	req(RREQ_CW_TOOL, CW_CANCEL);
++	CHECK(daisy_back() && sm.view.ch.rx_only);
++
++	daisy_start("N0CALL");
++	daisy_refused(446006250, TXDENY_BAND);		// PMR446
++	daisy_refused(156800000, TXDENY_BAND);		// marine distress
++	sm.set.tx_inhibit = true;
++	daisy_refused(145512500, TXDENY_INHIBIT);
++	sm.set.tx_inhibit = false;
++	hw.st.noise = 5;				// somebody there
++	daisy_ask(145512500, CW_SEND_DAISY);
++	run(DAISY_LISTEN_MS + 200u);
++	CHECK(!hw.keyed && !hw.tx_calls && sm.view.cw.refused && !sm.view.cw.daisy);
++	daisy_start("TYRELL");
++	daisy_refused(145512500, TXDENY_NO_CALLSIGN);
++
++	// The speaker only: never keys, on any channel
++	daisy_start("");
++	req(RREQ_CW_TOOL, (int32_t)cw_control_arg(18, 700, CW_PLAY_DAISY));
++	CHECK(sm.view.cw.preview && !sm.view.cw.rf_tx);
++	run(1000);
++	CHECK(!hw.keyed && hw.tx_calls == 0);
++	req(RREQ_CW_TOOL, CW_CANCEL);
++	CHECK(!sm.view.cw.preview && !sm.daisy_end);
++	// To the end through the real beep player, from an FM and a DMR channel: every note at its pitch, then silence
++	for (unsigned dmr = 0; dmr < 2; ++dmr) {
++		daisy_start("");
++		if (dmr) {
++			req(RREQ_ZONE_POS, 3);
++			run(200);
++			CHECK(sm.view.ch.mode == RADIO_MODE_DMR);
++		}
++		req(RREQ_CW_TOOL, (int32_t)cw_control_arg(18, 700, CW_PLAY_DAISY_ALL));
++		CHECK(sm.view.cw.preview && !sm.view.cw.refused);
++		unsigned heard = 0, right = 0, quiet = 99, up = 0, n = 0, blocks = 0;
++		int16_t last = 0;
++		for (; blocks < 2000u && sm.view.cw.preview; ++blocks) {
++			int16_t spk[AUDIO_BLOCK_SAMPLES];
++			beep_audio_block(NULL, spk, NULL);
++			for (unsigned i = 0; i < AUDIO_BLOCK_SAMPLES; ++i, ++n) {
++				quiet = spk[i] ? 0 : quiet + 1u;
++				if (quiet == 80u && up > 20u) {		// 10 ms of nothing: the note is over
++					unsigned hz = (up - 1u) * 8000u / (n - 80u);
++					if (heard < DAISY_ALL && hz + 25u > daisy_hz[daisy_notes[heard].pitch] &&
++					    hz < daisy_hz[daisy_notes[heard].pitch] + 25u)
++						right++;
++					heard++;
++					up = 0;
++				}
++				if (last <= 0 && spk[i] > 0 && !up++)
++					n = 0;
++				last = spk[i];
++			}
++			run(20);
++		}
++		CHECK(heard == DAISY_ALL && right == DAISY_ALL);
++		CHECK(blocks * 20u >= 28000u && blocks * 20u < 32000u);
++		CHECK(!sm.view.cw.preview && !sm.daisy_end && !hw.keyed && hw.tx_calls == 0);
++	}
++	cp_radio_name = "";
++}
++
++// How strong a tone is in n samples (Goertzel)
++static double tone_power(const int16_t *x, unsigned n, double hz)
++{
++	double c = 2.0 * cos(2.0 * 3.14159265358979 * hz / 8000.0), a = 0, b = 0;
++	for (unsigned i = 0; i < n; ++i) {
++		double t = x[i] + c * a - b;
++		b = a;
++		a = t;
++	}
++	return a * a + b * b - c * a * b;
++}
++
++// The picture read back from the sound: every dot of every line, by its tone
++static int16_t heard_pcm[200000];
++static unsigned picture_errors(unsigned pic, bool sideways, unsigned from)
++{
++	unsigned wrong = 0;
++	for (unsigned row = 0; row < AIRPIC_SIZE; ++row) {
++		double p[AIRPIC_SIZE], top = 0;
++		for (unsigned col = 0; col < AIRPIC_SIZE; ++col) {
++			p[col] = tone_power(heard_pcm + from + row * AIRPIC_ROW + 100u, 1024, (AIRPIC_BIN + col) * 31.25);
++			if (p[col] > top)
++				top = p[col];
++		}
++		for (unsigned col = 0; col < AIRPIC_SIZE; ++col)
++			wrong += (top > 1e4 && p[col] > top / 10.0) != airpic_sent(pic, sideways, row, col);
++	}
++	return wrong;
++}
++
++static void test_pictures(void)
++{
++	CHECK(airpic_dot(AIRPIC_HX, 2, 20) && !airpic_dot(AIRPIC_HX, 79, 0) && !airpic_dot(AIRPIC_COUNT, 0, 0) && !airpic_dot(0, 80, 0));
++	CHECK(airpic_sent(AIRPIC_HX, false, 79 - 20, 2) && airpic_sent(AIRPIC_HX, true, 2, 79 - 20));
++	for (unsigned i = 0; i < 2u * AIRPIC_COUNT; ++i) {
++		// On air: listens first, then the picture and nothing else, no tone generator, and the channel back
++		daisy_start("");
++		sent_read = NULL;
++		daisy_ask(145512500, (uint8_t)(CW_SEND_PICTURE + i));
++		CHECK(sm.view.cw.daisy && !hw.keyed && hw.rx_hz == 145512500);
++		run(DAISY_LISTEN_MS + 100u);
++		CHECK(hw.keyed && sm.view.cw.rf_tx && sent_read && !tone.hz && !tone.down);
++		if (!sent_read)
++			return;
++		size_t n = 0, got;
++		while (n + 32u <= sizeof heard_pcm / 2u && (got = sent_read(heard_pcm + n, 32)) != 0)
++			n += got;
++		CHECK(n == AIRPIC_LEAD + AIRPIC_SIZE * AIRPIC_ROW + 32u);
++		CHECK(picture_errors(i / 2u, i & 1u, AIRPIC_LEAD) == 0);
++		run(500);
++		CHECK(hw.keyed);			// until the last sample is out
++		signal_busy = false;
++		run(200);
++		CHECK(daisy_back() && hw.tx_calls == 1 && !sm.view.cw.refused);
++
++		// The speaker only
++		req(RREQ_CW_TOOL, (int32_t)cw_control_arg(18, 700, (uint8_t)(CW_PLAY_PICTURE + i)));
++		CHECK(sm.view.cw.preview);
++		unsigned first = 0;
++		n = 0;
++		for (unsigned blocks = 0; blocks < 1000u && sm.view.cw.preview; ++blocks) {
++			beep_audio_block(NULL, heard_pcm + n, NULL);
++			for (unsigned k = 0; k < AUDIO_BLOCK_SAMPLES && !first; ++k)
++				if (heard_pcm[n + k])
++					first = (unsigned)n + k;
++			n += AUDIO_BLOCK_SAMPLES;
++			run(20);
++			if (n + AUDIO_BLOCK_SAMPLES > sizeof heard_pcm / 2u)
++				break;
++		}
++		CHECK(!sm.view.cw.preview && !hw.keyed && hw.tx_calls == 1 && first);
++		// The blank lines a picture may begin with, and the silent blocks before the sound
++		unsigned blank = 0;
++		for (bool any = false; !any && blank < AIRPIC_SIZE; blank += !any)
++			for (unsigned col = 0; col < AIRPIC_SIZE; ++col)
++				any |= airpic_sent(i / 2u, i & 1u, blank, col);
++		unsigned start = (first - blank * AIRPIC_ROW - AIRPIC_LEAD) / 160u * 160u + AIRPIC_LEAD;
++		CHECK(picture_errors(i / 2u, i & 1u, start) == 0);
++	}
++	// Stopped in the middle, and a transmitter that refuses: nothing stays on
++	for (unsigned how = 0; how < 2; ++how) {
++		daisy_start("N0CALL");
++		sent_refuse = how;
++		daisy_ask(433500000, CW_SEND_PICTURE);
++		run(DAISY_LISTEN_MS + 600u);
++		CHECK(hw.keyed == !how);
++		req(RREQ_CW_TOOL, CW_CANCEL);
++		run(100);
++		CHECK(daisy_back() && !signal_busy);
++		sent_refuse = false;
++	}
++	daisy_start("N0CALL");
++	daisy_ask(446006250, CW_SEND_PICTURE);
++	CHECK(sm.view.cw.refused && sm.view.cw.tx_deny == TXDENY_BAND && daisy_back() && !hw.tx_calls);
++	// Daisy after a picture is Daisy
++	daisy_ask(145512500, CW_SEND_DAISY);
++	run(DAISY_LISTEN_MS + 600u);
++	CHECK(hw.keyed && tone.hz);
++	req(RREQ_CW_TOOL, CW_CANCEL);
++	run(100);
++	cp_radio_name = "";
++}
++#endif
++
+ #if CONFIG_MONITOR_SCAN && (CONFIG_P25 || CONFIG_NXDN || CONFIG_M17 || CONFIG_DSTAR)
+ static bool monitor_profile(uint8_t mode, uint8_t variant)
+ {
+@@ -15896,6 +16296,10 @@ int main(int argc, char **argv)
+ 	test_signal_data_tx();
+ #endif
+ 	test_cw_rf();
++#if CONFIG_MONITOR_SCAN
++	test_daisy();
++	test_pictures();
++#endif
+ #endif
+ #if (CONFIG_P25 && CONFIG_NXDN && CONFIG_YSF) || CONFIG_M17 || CONFIG_DSTAR
+ 	if (argc == 2)
+@@ -15909,6 +16313,7 @@ int main(int argc, char **argv)
+ #if CONFIG_MONITOR_SCAN
+ 	test_monitor_scan();
+ 	test_fast_waterfall();
++	test_explorer();
+ 	test_centered_rf();
+ 	test_monitor_repeater_voice_without_lc(SCAN_OFF, false);
+ 	test_monitor_repeater_voice_without_lc(SCAN_OFF, true);
+diff --git a/tests/host/radioListenBandsTest.c b/tests/host/radioListenBandsTest.c
+index 12cf2412d87ad7b3ddbbaee7c765fdbc5413a396..2f9535457cd6adf08a012b695540527465a4ecfd 100644
+--- a/tests/host/radioListenBandsTest.c
++++ b/tests/host/radioListenBandsTest.c
+@@ -164,7 +164,9 @@ static const hal_radio_t fake_radio = {
+ static void p_led(uint8_t which, bool on) { (void)which; (void)on; }
+ static uint16_t p_battery_mv(void) { return 8000; }
+ static uint8_t p_battery_pct(void) { return 80; }
+-static const hal_power_t fake_power = { .led = p_led, .battery_mv = p_battery_mv, .battery_pct = p_battery_pct };
++static uint8_t fake_mic;
++static uint8_t p_mic(void) { return fake_mic; }
++static const hal_power_t fake_power = { .mic_level = p_mic, .led = p_led, .battery_mv = p_battery_mv, .battery_pct = p_battery_pct };
+ 
+ static bool a_start(audio_block_cb_t cb, void *ctx) { (void)cb; (void)ctx; return true; }
+ static void a_stop(void) {}
+@@ -1397,6 +1399,113 @@ static void test_bench_tx_band(void)
+ 	ptt(false);
+ }
+ 
++#if CONFIG_MONITOR_SCAN
++// Spirit box: the monitor session hopping through broadcast FM
++static void test_broadcast_hopper(void)
++{
++	start();
++	req(RREQ_ZONE_POS, 2);
++	run(50);
++	const radio_monitor_view_t *v = &sm.view.monitor_scan;
++	struct mc_cfg cfg = { .lo = 87500000, .hi = 108000000, .step = 100000, .threshold = -65, .filter = MC_ANALOG,
++		.spectrum_only = true, .band = true, .hop_ms = 200, .hop_flags = RADIO_HOP_UP };
++	bc.settle_ms = 30;
++	CHECK(radio_sm_monitor_start(&sm, &cfg, now));
++	CHECK(v->hopping && hw.monitor_rx_only && bc.on && bc.khz == 87500);
++	run(1000);
++	CHECK(bc.audio && !hw.audio && v->sweep_seq - v->sweep_base >= 3 && v->sweep_seq - v->sweep_base <= 5 &&
++	      bc.khz == 87500 + 100 * (v->sweep_seq - v->sweep_base - 1));
++	CHECK(bc.volume == RADIO_BCAST_VOLUME_FIXED);
++	ptt(true); run(50); ptt(false);
++	CHECK(hw.tx_calls == 0);
++
++	// Hold, and go on
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_LISTEN | ((int32_t)RADIO_SWEEP_HERE << 8));
++	uint32_t khz = bc.khz;
++	run(1000);
++	CHECK(bc.khz == khz && bc.audio && v->manual_audio);
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_RESUME);
++	run(500);
++	CHECK(bc.khz != khz && !v->manual_audio);
++
++	// Down wraps round the band's edge; a changed setting restarts the hops, not the session
++	cfg.hop_flags = RADIO_HOP_DOWN;
++	CHECK(radio_sm_monitor_start(&sm, &cfg, now) && hw.monitor_rx_only);
++	run(300);
++	CHECK(bc.khz == 108000);
++
++	// Ask: the speaker off, the microphone's level in place of the receiver's, nothing sent, the station kept
++	khz = bc.khz;
++	uint32_t asked = v->sweep_seq;
++	fake_mic = 63;
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_LISTEN | ((int32_t)RADIO_SWEEP_HERE << 8) | (RADIO_HUNT_MIC << 24));
++	run(1000);
++	CHECK(!bc.audio && !hw.audio && bc.khz == khz && hw.tx_calls == 0 && hw.monitor_rx_only);
++	CHECK(v->sweep_seq - asked >= 12 && v->sweep[(v->sweep_seq - 1u) % RADIO_SWEEP_RING].dbm == RADIO_MIC_ZERO + 63);
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_RESUME);
++	run(500);
++	CHECK(bc.audio && bc.khz != khz && !v->manual_audio);
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_LISTEN | (30 << 8));	// the answer: a station by its place
++	run(500);
++	CHECK(bc.audio && bc.khz == 90500);
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_RESUME);
++	run(100);
++
++	// Stations only: no time spent on empty frequencies, which are not tried again
++	cfg.hop_flags = RADIO_HOP_UP | RADIO_HOP_STATIONS;
++	bc.sig_khz = 88300; bc.rssi = 60;
++	CHECK(radio_sm_monitor_start(&sm, &cfg, now));
++	uint32_t seq = v->sweep_seq, from = seq, heard_at = 0;
++	unsigned open = 0;
++	unsigned off = 0;
++	for (unsigned t = 0; t < 2000; t += 10) {
++		run(10);
++		for (; seq != v->sweep_seq; ++seq)
++			open += v->sweep[seq % RADIO_SWEEP_RING].open;
++		if (bc.audio && open)
++			heard_at = heard_at ? heard_at : bc.khz;
++	}
++	CHECK(heard_at == 88300 && open >= 1 && v->sweep_seq - from > 5u);
++	run(30000);			// the whole band learned by now
++	for (unsigned t = 0; t < 4000; t += 10) {
++		run(10);
++		off += bc.khz != 88300;
++	}
++	CHECK(off == 0 && bc.audio);
++	// No station strong enough anywhere: it settles for weaker ones instead of staying silent
++	bc.sig_khz = 0;
++	memset(sm.hop_weak, 0, sizeof sm.hop_weak);
++	run(120000);
++	CHECK(bc.audio && sm.monitor_session.scan.cfg.threshold < -65);
++
++	// Random: stays on the raster and in the band, and gets around
++	cfg.hop_flags = RADIO_HOP_RANDOM; cfg.hop_ms = 75;
++	CHECK(radio_sm_monitor_start(&sm, &cfg, now));
++	uint32_t last = 0, lo = UINT32_MAX, hi = 0;
++	unsigned hops = 0;
++	bool outside = false;
++	for (unsigned t = 0; t < 30000; t += 10) {
++		run(10);
++		if (bc.khz == last)
++			continue;
++		last = bc.khz;
++		++hops;
++		outside |= last < 87500 || last > 108000 || last % 100;
++		if (last < lo) lo = last;
++		if (last > hi) hi = last;
++	}
++	CHECK(!outside && hops > 150 && lo < 89500 && hi > 106000);
++
++	// A receiver that stops answering must not hang the radio; stopping brings the channel back
++	bc.status_fail = true;
++	run(1000);
++	bc.status_fail = false;
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_STOP);
++	run(50);
++	CHECK(!bc.on && !bc.audio && !hw.monitor_rx_only && !v->hopping && hw.rx_hz == 146520000 && hw.tx_calls == 0);
++}
++#endif
++
+ int main(void)
+ {
+ 	test_satcom_memory();
+@@ -1427,6 +1536,7 @@ int main(void)
+ 	test_monitor_am();
+ 	test_monitor_bcast();
+ 	test_monitor_bcast_unavailable();
++	test_broadcast_hopper();
+ #endif
+ 	printf("# radioListenBandsTest: %d checks, %s\n", checks, failures ? "FAILED" : "PASSED");
+ 	return failures != 0;
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index 11eb9c7ec3ec68f8b9ea925b0737e290797de17d..a5ff32102508043aef7228915960317a170a7a74 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -1901,6 +1901,43 @@ bool radio_req_monitor_spectrum(uint32_t lo,uint32_t hi,uint32_t step)
+     view.monitor_scan.spectrum_continuous=view.monitor_scan.spectrum_only=true;
+     changed();return true;
+ }
++bool radio_req_monitor_band(uint32_t lo, uint32_t hi, uint32_t step, int16_t threshold,
++	uint16_t hop_ms, uint8_t hop_flags)
++{
++	(void)hop_flags;
++	if (view.monitor_scan.state != MC_OFF && !view.monitor_scan.spectrum_only)
++		return false;
++	if (step < 6250u || hi <= lo || (hi - lo) % step || (hi - lo) / step > RADIO_SWEEP_MAX)
++		return false;
++	uint32_t seq = view.monitor_scan.sweep_seq;
++	if (!radio_req_monitor_scan_start(lo, hi, step, threshold, MC_ANALOG))
++		return false;
++	radio_monitor_view_t *m = &view.monitor_scan;
++	m->spectrum_first = m->sweep_hz = lo;
++	m->spectrum_step = step;
++	m->spectrum_only = m->band = true;
++	m->hopping = hop_ms != 0;
++	m->sweep_seq = m->sweep_base = seq;
++	changed();
++	return true;
++}
++uint8_t sim_hunt_sound;		// what Signal hunter asked of the speaker, for its test
++void radio_req_monitor_listen(uint16_t at)
++{
++	radio_monitor_view_t *m = &view.monitor_scan;
++	if (m->state == MC_OFF || !m->band)
++		return;
++	m->state = MC_PAUSED;
++	m->manual_audio = true;
++	if (at != RADIO_SWEEP_HERE)
++		m->sweep_hz = m->hz = m->spectrum_first + at * m->spectrum_step;
++	changed();
++}
++void radio_req_monitor_hunt(uint16_t at, uint8_t sound)
++{
++	sim_hunt_sound = sound;
++	radio_req_monitor_listen(at);
++}
+ bool radio_req_monitor_scan_list(const uint32_t *hz, uint8_t count, uint16_t mask)
+ {
+ 	(void)mask;
+@@ -1912,11 +1949,12 @@ void radio_req_monitor_scan(uint8_t command)
+ 	if (m->state == MC_OFF)
+ 		return;
+ 	switch (command) {
+-	case RADIO_MONITOR_STOP: m->state = MC_OFF; m->spectrum_only=m->spectrum_continuous=false; break;
++	case RADIO_MONITOR_STOP: m->state = MC_OFF; m->spectrum_only=m->spectrum_continuous=m->band=m->manual_audio=false; break;
+ 	case RADIO_MONITOR_PAUSE: m->state = MC_PAUSED; break;
+ 	case RADIO_MONITOR_SKIP:
+ 	case RADIO_MONITOR_RESUME:
+ 		m->state = MC_LISTEN;
++		m->manual_audio = false;
+ 		m->mode = MC_UNKNOWN;
+ 		m->hz = sim_monitor_hi - m->hz >= sim_monitor_step ? m->hz + sim_monitor_step : sim_monitor_hi;
+ 		break;
+@@ -1927,10 +1965,22 @@ void radio_req_monitor_scan(uint8_t command)
+ #endif
+ 
+ #if CONFIG_CW
++uint32_t sim_daisy_hz;
++uint8_t sim_cw_command;
+ void radio_req_cw(uint8_t command, uint8_t wpm, uint16_t pitch)
+ {
++	sim_cw_command = command;
++	if (command == CW_SEND_DAISY || command == CW_SEND_DAISY_ALL || (command >= CW_SEND_PICTURE && command < CW_PLAY_PICTURE)) {
++		sim_daisy_hz = ((uint32_t)pitch << 8 | wpm) * 100u;
++		view.cw.refused = false;
++		view.cw.daisy = view.cw.rf_tx = true;
++		changed();
++		return;
++	}
+ 	view.cw.wpm = wpm;
+ 	view.cw.pitch_hz = pitch;
++	if (command >= CW_PLAY_PICTURE && command < CW_ACTIONS)
++		view.cw.preview = true;
+ 	switch (command) {
+ 	case CW_RX_START:
+ 	case CW_RX_DTMF_START: case CW_RX_RTTY_START: case CW_RX_PSK_START:
+@@ -1947,12 +1997,13 @@ void radio_req_cw(uint8_t command, uint8_t wpm, uint16_t pitch)
+ 		view.cw.active = !view.cw.refused;
+ 		break;
+ 	case CW_CANCEL:
+-		view.cw.key_armed = view.cw.preview = view.cw.rf_tx = false;
++		view.cw.key_armed = view.cw.preview = view.cw.rf_tx = view.cw.daisy = false;
+ 		/* fall through */
+ 	case CW_RX_STOP: view.cw.data_rx=0; view.cw.refused = view.cw.active = false; break;
+ 	case CW_PREVIEW_CQ:
+ 	case CW_PREVIEW_CALL:
+ 	case CW_PREVIEW_73:
++	case CW_PLAY_DAISY: case CW_PLAY_DAISY_ALL:
+ 	case CW_PREVIEW_TEXT: view.cw.preview = true; break;
+ 	case CW_SEND_CQ:
+ 	case CW_SEND_CALL:
+diff --git a/tests/host/uiExplorerTest.c b/tests/host/uiExplorerTest.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..14d4d113758da03ca1825d2bfcf34c01c7e5155e
+--- /dev/null
++++ b/tests/host/uiExplorerTest.c
+@@ -0,0 +1,485 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Copyright (c) 2026 Tyrell
++// Band waterfall, Night watch and Spirit box through the UI simulator. With a directory as argument it also saves the
++// screens there as PNG. The signals are made up here: the simulator has no receiver.
++#include <math.h>
++#include <stdio.h>
++#include <string.h>
++#include "sim/ui_sim.h"
++#include "ui/ui_nav.h"
++#include "ui/gfx.h"
++#include "ui/ui_screens.h"
++// The simulator owns a writable descriptor, as in sim/ui_sim.c
++#define board board_as_declared
++#include "board.h"
++#undef board
++extern board_t board;
++
++#include "position/position.h"
++
++// No GPS receiver behind the simulator's clock
++bool position_gps_clock(uint32_t *date, uint32_t *hms, uint32_t now_ms) { (void)date; (void)hms; (void)now_ms; return false; }
++bool position_gps(position_gps_t *fix, uint32_t now_ms) { (void)fix; (void)now_ms; return false; }
++
++extern uint8_t sim_hunt_sound;
++static unsigned failures, checks;
++static const char *shots;
++#define CHECK(c) do { ++checks; if (!(c)) { fprintf(stderr, "line %u: %s\n", __LINE__, #c); ++failures; } } while (0)
++
++static void run(const char *script)
++{
++	char err[160];
++	++checks;
++	if (!sim_run(script, err, sizeof err)) {
++		fprintf(stderr, "script %s: %s\n", script, err);
++		++failures;
++	}
++}
++
++static void shot(const char *name)
++{
++	char path[512];
++	ui_dirty();	// the test writes the view directly
++	run("wait:60");
++	if (!shots)
++		return;
++	snprintf(path, sizeof path, "%s/%s.png", shots, name);
++	CHECK(sim_save_png(path, 2));
++}
++
++static radio_monitor_view_t *mon(void) { return (radio_monitor_view_t *)&sim_view()->monitor_scan; }
++
++static bool open_tool(const char *label)
++{
++	ui_push(SCR_SIGNAL_TOOLS, 0);
++	const ui_scr_def_t *s = ui_scr[SCR_SIGNAL_TOOLS];
++	for (uint16_t i = 0; i < s->count(); ++i) {
++		ui_item_t it = { 0 };
++		s->item(i, &it);
++		if (strcmp(it.label, label) == 0) {
++			s->select(i, false);
++			run("wait:50");
++			return true;
++		}
++	}
++	return false;
++}
++
++static uint32_t seed = 12345;
++static int rnd(unsigned n) { seed = seed * 1103515245u + 12345u; return (int)((seed >> 16) % n); }
++
++static void put(unsigned at, double dbm, bool open)
++{
++	radio_monitor_view_t *m = mon();
++	m->sweep[m->sweep_seq % RADIO_SWEEP_RING] = (radio_sweep_t){ .at = (uint16_t)at, .dbm = (int8_t)dbm, .open = open };
++	++m->sweep_seq;
++	m->sweep_hz = m->spectrum_first + at * m->spectrum_step;
++	if (m->sweep_seq % 16u == 0)
++		run("wait:20");
++}
++
++// The simulator's radio has no such keys; the DM-32UV's are P1 and P2
++static void press(uint8_t action)
++{
++	const input_event_t ev = { .action = action, .gesture = GESTURE_PRESS };
++	CHECK(ui_scr[ui_frame()->scr]->key(&ev));
++	run("wait:60");
++}
++
++static double noise(void) { return -121.0 + (rnd(100) + rnd(100) + rnd(100)) / 40.0; }
++
++// A signal's level some raster steps from its middle: it spills over into the neighbors
++static double skirt(double dbm, double steps, double width) { return dbm - 9.0 * steps * steps / (width * width); }
++
++// One sweep of 2 m as a handheld may hear it: two repeaters, packet bursts, a talker, a drifting carrier, weak ones
++static void sweep_to(unsigned n, unsigned end)
++{
++	for (unsigned at = 0; at < end; ++at) {
++		double v = noise(), s[7] = {
++			skirt(-62 - (int)(n % 5u), (double)at - 128.0, 1.3), n % 17u > 5u ? skirt(-83, (double)at - 134.0, 1.2) : -200,
++			n % 3u ? -200 : skirt(-76, (double)at - 64.0, 1.0), n % 23u > 12u ? skirt(-71 - rnd(6), (double)at - 100.0, 1.4) : -200,
++			skirt(-94, (double)at - 24.0 - n * 0.45, 0.9), skirt(-107 + 3 * sin(n / 3.0), (double)at - 45.0, 1.5),
++			skirt(-103, (double)at - 151.0, 1.0) };
++		for (unsigned i = 0; i < 7; ++i)
++			if (s[i] > v)
++				v = s[i];
++		put(at, v, v > -100);
++	}
++	ui_dirty();
++	run("wait:60");
++}
++
++static void waterfall_test(const sim_geom_t *g)
++{
++	sim_reset(g, SIM_MAP_K);
++	run("bcast extended-bands");
++	CHECK(open_tool("Band waterfall"));
++	run("expect:screen=band-waterfall");
++	CHECK(mon()->band && mon()->spectrum_first == 144000000 && mon()->spectrum_step == 12500);
++	shot("waterfall_empty");
++	sweep_to(0, 70);
++	shot("waterfall_first_sweep");
++	for (unsigned n = 0; n < 45; ++n)
++		sweep_to(n, 161);
++	sweep_to(45, 90);
++	shot("waterfall");
++	run("ok");	// listen to the strongest: its exact frequency
++	if (mon()->hz != 145600000) fprintf(stderr, "listening on %u\n", (unsigned)mon()->hz);
++	CHECK(mon()->manual_audio && mon()->state == MC_PAUSED && mon()->hz == 144000000 + 128 * 12500);
++	mon()->rssi_dbm = -64;
++	shot("waterfall_listen");
++	run("up");
++	CHECK(mon()->manual_audio && mon()->hz == 145612500);
++	run("down down");
++	CHECK(mon()->hz == 145587500);
++	press(ACT_NAV_RIGHT);	// to the next signal, and back
++	CHECK(mon()->manual_audio && mon()->hz > 145587500);
++	press(ACT_NAV_LEFT);
++	press(ACT_NAV_LEFT);
++	CHECK(mon()->hz < 145600000);
++	run("ok");
++	CHECK(!mon()->manual_audio && mon()->state == MC_LISTEN);
++	run("0 wait:60");
++	shot("waterfall_full");
++	// Every band is a valid request and fits the columns, and the marker wraps at both ends
++	static const char *const keys[] = { "1", "2", "3", "4", "5", "6", "7", "8", "9" };
++	static const unsigned steps[] = { 161, 161, 33, 761, 242, 137, 206, 45, 601 };
++	run("0");
++	for (unsigned i = 0; i < 9; ++i) {
++		mon()->state = MC_OFF;
++		run(keys[i]);
++		CHECK(mon()->state == MC_LISTEN && mon()->band);
++		for (unsigned n = 0; n < 2u * steps[i] + 9u; ++n)
++			put(n % steps[i], n % steps[i] == steps[i] - 2u ? -50 : noise(), false);
++		ui_dirty();
++		run("wait:60 ok");
++		CHECK(mon()->hz == mon()->spectrum_first + (steps[i] - 2u) * mon()->spectrum_step);
++		if (i == 3)
++			shot("waterfall_airband");
++		run("ok up up up down down down down");
++	}
++	// PTT does nothing here, and leaving stops the sweep
++	run("ptt");
++	CHECK(sim_rec.tx_count == 0);
++	run("back expect:screen=signal-tools");
++	CHECK(mon()->state == MC_OFF && !mon()->band);
++}
++
++static void hit(uint32_t hz, int16_t dbm)
++{
++	put((hz - mon()->spectrum_first) / mon()->spectrum_step, dbm, true);
++	run("wait:40");
++}
++
++static void night_test(const sim_geom_t *g)
++{
++	sim_reset(g, SIM_MAP_K);
++	run("extended-bands");
++	CHECK(open_tool("Night watch"));
++	run("1 expect:screen=night-watch wait:100");
++	shot("night_empty");
++	// One strong transmission seen on three touching steps is one entry, on the middle one
++	hit(145487500, -95); hit(145500000, -61); hit(145512500, -97);
++	run("wait:1500");
++	hit(145500000, -63);		// the next sweep: the same transmission goes on
++	run("wait:1500");
++	hit(144800000, -88);
++	run("wait:60000");
++	hit(145500000, -66);		// after a quiet minute: another
++	run("wait:1500");
++	hit(145750000, -101);
++	run("wait:600000");
++	for (unsigned i = 0; i < 4; ++i) {
++		hit(144800000, -84);
++		run("wait:90000");
++	}
++	run("wait:1500");
++	shot("night_log");
++	for (unsigned i = 0; i < 40 && ui_st.clock_minute < 0; ++i) {	// a set clock, as the radio has: 07:12
++		ui_st.clock_minute = 7 * 60 + 12;
++		run("wait:30");
++	}
++	CHECK(ui_st.clock_minute == 432);
++	shot("night_clock");
++	// Paused or away: nothing is lost, and the log is still there
++	run("ok");
++	CHECK(mon()->state == MC_PAUSED);
++	run("back expect:screen=signal-tools");
++	CHECK(mon()->state == MC_OFF);
++	CHECK(open_tool("Night watch"));
++	run("wait:100");
++	shot("night_reopened");
++	// More frequencies than the log holds
++	for (unsigned i = 0; i < 40; ++i) {
++		hit(144000000 + i * 50000, -90);
++		run("wait:1100");
++	}
++	shot("night_full");
++	for (unsigned i = 0; i < 40; ++i)
++		run("down");
++	run("up 0 wait:50 0 wait:3000");
++	shot("night_cleared");
++	run("back");
++}
++
++static void spirit_test(const sim_geom_t *g)
++{
++	sim_reset(g, SIM_MAP_K);
++	run("bcast extended-bands");
++	CHECK(open_tool("Spirit box"));
++	run("expect:screen=spirit-box");
++	CHECK(mon()->hopping && mon()->spectrum_step == 100000);
++	// Stations as spread over the dial as in most places, heard in random order
++	static const struct { unsigned at; int dbm; } stations[] = { { 6, -72 }, { 19, -55 }, { 31, -80 }, { 43, -61 }, { 58, -48 },
++		{ 74, -77 }, { 88, -66 }, { 101, -52 }, { 114, -58 }, { 133, -83 }, { 147, -63 }, { 160, -50 }, { 178, -71 }, { 196, -60 } };
++	for (unsigned n = 0; n < 900; ++n) {
++		unsigned at = n == 899 ? 114 : (unsigned)rnd(206);
++		double v = -104 + rnd(8);
++		for (unsigned i = 0; i < sizeof stations / sizeof stations[0]; ++i) {
++			double s = skirt(stations[i].dbm, (double)at - stations[i].at, 1.0);
++			if (s > v)
++				v = s;
++		}
++		put(at, v, v > -65);
++	}
++	for (unsigned n = 0; n < 24; ++n) {
++		unsigned at = (unsigned)stations[(n * 5u + n / 14u) % 14u].at;
++		put(at, stations[(n * 5u + n / 14u) % 14u].dbm, true);
++		run("wait:700");
++	}
++	shot("spirit");
++	run("3");
++	CHECK(mon()->manual_audio);
++	bool roomy = gfx_height() >= 200;	// the smallest screens have no room for the picture
++	if (roomy)
++		run("expect:shows=hold");
++	run("wait:600");
++	shot("spirit_hold");
++	run("3");
++	CHECK(!mon()->manual_audio);
++	// Ask: the speaker off and the microphone's level watched until the question is over
++	run("ok");
++	CHECK(mon()->manual_audio && sim_hunt_sound == RADIO_HUNT_MIC);
++	put(57, -40, false);		// a station's level still under way is no voice
++	run("wait:100");
++	if (roomy)
++		run("expect:shows=loud");
++	run("wait:400");
++	for (unsigned i = 0; i < 30; ++i) {
++		put(57, RADIO_MIC_ZERO + 20 + (i > 8 && i < 25 ? 35 : 0), false);
++		run("wait:60");
++		if (i == 5)
++			shot("spirit_ask");
++		if (i == 20)
++			shot("spirit_heard");
++	}
++	if (roomy)
++		run("expect:shows=hear");
++	run("wait:1400");
++	if (roomy)
++		run("expect:shows=Reaching");
++	CHECK(!mon()->manual_audio);
++	run("wait:2600");
++	if (roomy)
++		run("expect:shows=Reaching");	// nothing found yet
++	shot("spirit_seek");
++	put(88, -52, true);
++	run("wait:100");
++	CHECK(mon()->manual_audio && mon()->sweep_hz == 87500000 + 88 * 100000);
++	run("wait:1500");
++	shot("spirit_answer1");
++	run("wait:2500");
++	shot("spirit_answer");
++	run("wait:4500");
++	CHECK(!mon()->manual_audio);
++	// Nobody speaks, no station: an answer comes all the same
++	run("ok wait:7200");
++	if (roomy)
++		run("expect:shows=Reaching");
++	run("wait:7200 expect:hides=Reaching");
++	CHECK(mon()->manual_audio);
++	run("ok wait:100");
++	CHECK(sim_hunt_sound == RADIO_HUNT_MIC && mon()->manual_audio);
++	run("ok wait:100");
++	CHECK(!mon()->manual_audio);
++	run("up");			// a changed setting ends the talk
++	run("wait:100 expect:hides=Reaching");
++	CHECK(!mon()->manual_audio);
++	run("up up up up up down 1 1 1 2 wait:100");
++	CHECK(mon()->hopping);
++	shot("spirit_settings");
++	run("back expect:screen=signal-tools");
++	CHECK(mon()->state == MC_OFF);
++}
++
++static void walk(double from, double to, unsigned n)
++{
++	for (unsigned i = 0; i < n; ++i) {
++		put((mon()->hz - mon()->spectrum_first) / 12500u, from + (to - from) * i / n + 6 * sin(i / 9.0) + rnd(3) - 1, true);
++		run("wait:100");
++	}
++}
++
++static void hunter_test(const sim_geom_t *g)
++{
++	sim_reset(g, SIM_MAP_K);
++	run("extended-bands");
++	uint32_t hz = sim_view()->ch.rx_hz;
++	CHECK(open_tool("Signal hunter"));
++	run("expect:screen=signal-hunter");
++	CHECK(mon()->manual_audio && mon()->hz == hz && sim_hunt_sound == RADIO_HUNT_BEEPS);
++	shot("hunter_start");
++	walk(-108, -108, 40);
++	shot("hunter_far");
++	walk(-108, -68, 210);
++	shot("hunter");
++	walk(-66, -42, 60);
++	shot("hunter_strong");
++	run("1");
++	CHECK(sim_hunt_sound == RADIO_HUNT_SPEAKER);
++	run("1 1");
++	CHECK(sim_hunt_sound == RADIO_HUNT_BEEPS);
++	run("2");
++	CHECK(mon()->hz == hz + 12500 || mon()->hz == hz - 12500);
++	run("2 2 up");
++	CHECK(mon()->hz == hz + 12500);
++	run("ok ptt");
++	CHECK(sim_rec.tx_count == 0);
++	run("back expect:screen=signal-tools");
++	CHECK(mon()->state == MC_OFF);
++	// From the waterfall to a signal heard, and back to the sweep
++	CHECK(open_tool("Band waterfall"));
++	run("1");
++	sweep_to(0, 161);
++	sweep_to(1, 161);
++	run("ok");
++	hz = mon()->hz;
++	run("0 expect:screen=signal-hunter");
++	CHECK(mon()->manual_audio && mon()->hz == hz && mon()->spectrum_first == hz);
++	run("back expect:screen=band-waterfall wait:200");
++	CHECK(mon()->state == MC_LISTEN && !mon()->manual_audio && mon()->spectrum_first == 144000000);
++	sweep_to(2, 161);
++	run("back");
++	CHECK(mon()->state == MC_OFF);
++}
++
++extern uint32_t sim_daisy_hz;
++static void daisy_test(const sim_geom_t *g)
++{
++	sim_reset(g, SIM_MAP_K);
++	radio_view_t *v = (radio_view_t *)sim_view();
++	CHECK(open_tool("Daisy"));
++	run("expect:screen=daisy");
++	CHECK(!v->cw.rf_tx && !v->cw.preview);		// opening it sends nothing
++	shot("daisy");
++	run("quick");
++	CHECK(v->cw.preview && !v->cw.rf_tx);
++	run("wait:200 ok");
++	CHECK(!v->cw.preview && !v->cw.rf_tx);		// the key that stops the speaker does not send
++	sim_daisy_hz = 0;
++	run("4 3 3 9");
++	shot("daisy_type");
++	run("back 5 ok");				// deletes the 9
++	CHECK(!v->cw.rf_tx && !sim_daisy_hz);		// setting the frequency does not send either
++	run("ok");
++	CHECK(v->cw.rf_tx && sim_daisy_hz == 433500000u);
++	run("ok");
++	CHECK(!v->cw.rf_tx);
++	run("1 4 5 5 1 2 5 ok");			// seven digits need no OK
++	CHECK(v->cw.rf_tx && sim_daisy_hz == 145512500u);
++	run("ok 4 4 6 0 0 6 ok wait:3000 ok");		// PMR446 is refused, the old one stays
++	CHECK(sim_daisy_hz == 145512500u);
++	run("ok up ok wait:16000");
++	CHECK(v->cw.rf_tx);
++	shot("daisy_air");
++	run("back expect:screen=signal-tools");
++	CHECK(!v->cw.rf_tx && !v->cw.daisy);
++	CHECK(open_tool("Daisy"));
++	v->cw.daisy = true;
++	run("wait:200");
++	shot("daisy_listen");
++	v->cw.daisy = false;
++	v->cw.refused = true;
++	v->cw.tx_deny = TXDENY_NO_CALLSIGN;
++	run("wait:200");
++	shot("daisy_refused");
++	run("up back");
++}
++
++extern uint8_t sim_cw_command;
++static void pictures_test(const sim_geom_t *g)
++{
++	static const char *const files[] = { "picture_hx", "picture_pentagram" };
++	static const char *const down[] = { "", "down " };
++	sim_reset(g, SIM_MAP_K);
++	radio_view_t *v = (radio_view_t *)sim_view();
++	for (unsigned i = 0; i < 2; ++i) {
++		CHECK(open_tool("Waterfall pictures"));
++		run("expect:screen=pictures wait:100");
++		if (!i)
++			shot("pictures");
++		run(down[i]);
++		run("ok expect:screen=daisy wait:100");
++		CHECK(!v->cw.rf_tx && !v->cw.preview);
++		shot(files[i]);
++		run("quick");
++		CHECK(v->cw.preview && !v->cw.rf_tx && sim_cw_command == CW_PLAY_PICTURE + 2 * i);
++		run("wait:7000");
++		if (!i)
++			shot("picture_half");
++		run("ok up ok");
++		CHECK(v->cw.rf_tx && sim_cw_command == CW_SEND_PICTURE + 2 * i + 1);
++		run("wait:8000");
++		if (i == 1)
++			shot("picture_sideways");
++		run("ok up");
++		CHECK(!v->cw.rf_tx);
++		run("back expect:screen=pictures back expect:screen=signal-tools");
++	}
++	CHECK(open_tool("Daisy"));			// and Daisy is Daisy again
++	run("ok");
++	CHECK(v->cw.rf_tx && (sim_cw_command == CW_SEND_DAISY || sim_cw_command == CW_SEND_DAISY_ALL));
++	run("ok back");
++}
++
++int main(int argc, char **argv)
++{
++	shots = argc > 1 ? argv[1] : NULL;
++	const sim_geom_t *dm32 = sim_geom_find("240x320i10x5");
++	waterfall_test(dm32);
++	night_test(dm32);
++	spirit_test(dm32);
++	hunter_test(dm32);
++	daisy_test(dm32);
++	pictures_test(dm32);
++	const char *dir = shots;
++	shots = NULL;	// the small display classes: only that nothing breaks
++	for (int i = 0; i < sim_geom_count; ++i) {
++		waterfall_test(&sim_geoms[i]);
++		night_test(&sim_geoms[i]);
++		spirit_test(&sim_geoms[i]);
++		hunter_test(&sim_geoms[i]);
++		daisy_test(&sim_geoms[i]);
++		pictures_test(&sim_geoms[i]);
++	}
++	if (dir) {
++		shots = dir;
++		sim_reset(dm32, SIM_MAP_K);
++		ui_push(SCR_SIGNAL_TOOLS, 0);
++		run("up up wait:3000");
++		shot("menu");
++		sim_reset(dm32, SIM_MAP_K);
++		ui_push(SCR_ABOUT, 0);
++		shot("about");
++		char path[512];
++		// nothing may redraw over it before it is saved
++		run("splash expect:shows=" FIRMWARE_OWNER " expect:hides=RadioFoundry expect:hides=Foundry");
++		snprintf(path, sizeof path, "%s/startup%s.png", shots, CONFIG_UI_KAWAII ? "_cat" : "");
++		run("back wait:3000");		// the start screen is the logo alone, whatever picture is stored
++		gfx_frame_begin();
++		ui_draw_logo();
++		CHECK(sim_save_png(path, 2));
++	}
++	printf("# uiExplorerTest: %u checks, %s\n", checks, failures ? "FAILED" : "PASSED");
++	return failures != 0;
++}
