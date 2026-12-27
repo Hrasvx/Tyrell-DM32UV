@@ -4101,7 +4101,7 @@ index 0000000000000000000000000000000000000000..19bfe2ab486742c41c6c2d4de967f9c6
 +}
 diff --git a/core/ui/globe_ui.inc b/core/ui/globe_ui.inc
 new file mode 100644
-index 0000000000000000000000000000000000000000..ef1fbd418436a38f6fc2f0e3d49efbfe305a20d6
+index 0000000000000000000000000000000000000000..7489086c4a00af34af2d29e1231b33aac9de0b7c
 --- /dev/null
 +++ b/core/ui/globe_ui.inc
 @@ -0,0 +1,486 @@
@@ -4165,7 +4165,7 @@ index 0000000000000000000000000000000000000000..ef1fbd418436a38f6fc2f0e3d49efbfe
 +	gl_loaded = 0;
 +	if (gl_pick >= gl_count)
 +		gl_pick = 0;
-+	gl_timed = gl_fast = gl_follow = gl_shown = false;
++	gl_fast = gl_follow = gl_shown = false;	// the time stays known: GPS is soon lost indoors, the radio counts on
 +	gl_ahead_ms = 0;
 +	gl_lat = 3600;				// 20 degrees north
 +	gl_lon = 2700;				// 15 degrees east
@@ -6280,10 +6280,10 @@ index 11eb9c7ec3ec68f8b9ea925b0737e290797de17d..2f097d89c589de4d4a14738dcfea343c
  	case CW_SEND_CALL:
 diff --git a/tests/host/uiExplorerTest.c b/tests/host/uiExplorerTest.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..cbdfde6b048314a379ac1b5d680edee60a3a2f98
+index 0000000000000000000000000000000000000000..109a55883fcdb5f398cd4c557b6b21396937a9ca
 --- /dev/null
 +++ b/tests/host/uiExplorerTest.c
-@@ -0,0 +1,734 @@
+@@ -0,0 +1,741 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Copyright (c) 2026 Tyrell
 +// Band waterfall, Night watch and Spirit box through the UI simulator. With a directory as argument it also saves the
@@ -6906,6 +6906,13 @@ index 0000000000000000000000000000000000000000..cbdfde6b048314a379ac1b5d680edee6
 +	CHECK(sat_tuned != 0);
 +	sat_tuned = 0;
 +	run("back expect:screen=live-globe wait:600 back expect:screen=signal-tools");
++	sat_clock = false;			// GPS lost, as indoors: opened again, it still knows the time
++	run("wait:60000");
++	CHECK(open_tool("Live globe"));
++	run("wait:2500 expect:shows=NOAA expect:shows=km expect:hides=Waiting");
++	sat_utc += 7200;			// and takes GPS's own as soon as it is back
++	sat_clock = true;
++	run("wait:2500 expect:shows=km back expect:screen=signal-tools");
 +	CHECK(open_tool("Band waterfall"));	// the shared memory is its own again
 +	run("wait:100 back");
 +	sat_n = 0;

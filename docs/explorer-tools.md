@@ -1,9 +1,10 @@
 # Explorer tools
 
-Eight tools under Tools > Signal tools (`--signal-tools` build). All but Daisy and Waterfall pictures are receive only:
-while one runs, the monitor session blocks PTT and every other transmitter; Back stops it and restores the channel. An
-earlier build with the first four ran on a DM-32UV. Daisy, Waterfall pictures, Smart scan, Live globe and the current
-Spirit box have been tested on the host simulator only: nothing here has been transmitted by a radio yet.
+Eight tools under Tools > Signal tools (`--signal-tools` build). All but Daisy and Waterfall pictures are receive
+only: while one runs, the monitor session blocks PTT and every other transmitter; Back stops it and restores the
+channel. An earlier build with the first four ran on a DM-32UV. Live globe ran on one too, before its last small
+fixes. Daisy, Waterfall pictures, Smart scan and the current Spirit box have been tested on the host simulator only:
+nothing here has been transmitted by a radio yet.
 
 Band keys, in Band waterfall, Night watch and Smart scan:
 
@@ -56,7 +57,7 @@ Band keys, in Band waterfall, Night watch and Smart scan:
   each with the way it came (`core/satellite/globe.c`, `core/ui/globe_ui.inc`). Up / Down choose one, OK follows it or
   lets the Earth turn, 1 runs time 60 times faster, 0 opens it in the Satellite screen and tunes the radio to it. The
   circle is where it is above the horizon; it and the marker turn green when that includes you. The marker is the GPS
-  position, or Greenwich without one. Needs the time from GPS and orbit data no older than the store
+  position, or Greenwich without one. Needs the time from GPS once after switching on, and orbit data no older than the store
   accepts; without the time the Earth turns alone. Outlines are drawn by hand (`tools/make_earth.py`), so small islands
   are missing. Very far satellites are drawn closer than they are.
   While the backlight is off it rests, to save the battery. The satellites come from the flasher's Satellite TLE Update.
