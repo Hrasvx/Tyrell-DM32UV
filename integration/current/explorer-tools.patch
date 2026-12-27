@@ -504,10 +504,10 @@ index 0000000000000000000000000000000000000000..f1892c01b135750aa87b6cd831314607
 +#endif
 diff --git a/core/radio/explorer_sm.inc b/core/radio/explorer_sm.inc
 new file mode 100644
-index 0000000000000000000000000000000000000000..34e06ab6b13830f95e31410bebc780db7bd19ad1
+index 0000000000000000000000000000000000000000..2bdeef0c3276bff579b77566ca3576c3756031b0
 --- /dev/null
 +++ b/core/radio/explorer_sm.inc
-@@ -0,0 +1,259 @@
+@@ -0,0 +1,384 @@
 +/* SPDX-License-Identifier: GPL-3.0-or-later */
 +/* Copyright (c) 2026 Tyrell */
 +/* Explorer tools, radio task side: band sweep, activity hits, listening on a bin and the broadcast hopper.
@@ -529,6 +529,11 @@ index 0000000000000000000000000000000000000000..34e06ab6b13830f95e31410bebc780db
 +#endif
 +}
 +
++static bool explorer_smart(const struct mc_cfg *c)
++{
++	return c->band && !c->hop_ms && (c->hop_flags & RADIO_SWEEP_SMART);
++}
++
 +static void explorer_start(radio_sm_t *sm, const struct mc_cfg *cfg, uint32_t now_ms)
 +{
 +	radio_monitor_view_t *v = &sm->view.monitor_scan;
@@ -536,6 +541,12 @@ index 0000000000000000000000000000000000000000..34e06ab6b13830f95e31410bebc780db
 +	sm->sweep_id = 0;
 +	sm->sweep_held = 0;
 +	sm->hunt = RADIO_HUNT_OFF;
++	sm->smart_hold = false;
++	sm->smart_floor = 0;
++	sm->smart_shadow = -160;
++	sm->smart_try = 0;
++	sm->smart_steps = 0;
++	sm->smart_at = cfg->lo;			// where the start tuned
 +	v->sweep_hz = cfg->lo;
 +	sm->hop_ready = false;
 +	if (!v->hopping)			// a new session, perhaps somewhere else; a changed setting keeps the list
@@ -556,6 +567,106 @@ index 0000000000000000000000000000000000000000..34e06ab6b13830f95e31410bebc780db
 +	v->sweep_hz = hz;
 +}
 +
++static void explorer_listen(radio_sm_t *sm, uint32_t at, uint32_t hunt, uint32_t now_ms);
++static void monitor_command(radio_sm_t *sm, int32_t cmd, uint32_t now_ms);
++
++/* ---- Smart scan: the raster goes on step by step, and every few steps comes one of the frequencies learned ---- */
++#define SMART_EVERY 4u
++#define SMART_REAL_MS 150u		// heard this long: a transmission
++#define SMART_FALSE_MS 250u		// not confirmed by then: go on
++#define SMART_STAY_MS 2500u		// after it ends, for the answer
++#define SMART_ALWAYS_MS 60000u		// on without a break: a beacon or noise, not worth waiting for
++
++static uint32_t explorer_smart_next(radio_sm_t *sm, const struct mc_cfg *cfg, uint32_t old)
++{
++	if (!old)
++		return monitor_raster(old, cfg);	// the start
++	if (!sm->smart_try && ++sm->smart_steps > SMART_EVERY) {
++		sm->smart_steps = 0;
++		uint32_t hz = smart_pick(cfg->lo, cfg->hi, cfg->step);
++		if (hz && hz != sm->smart_at && monitor_allowed(hz, NULL))
++			return hz;
++	}
++	return sm->smart_at = monitor_raster(sm->smart_at, cfg);
++}
++
++// A signal and not just noise: over the squelch, and clear of what the band shows where nothing is
++static bool explorer_smart_open(radio_sm_t *sm, const radio_status_t *st)
++{
++	uint8_t sq = sm->monitor_saved_squelch ? sm->monitor_saved_squelch : 1u;
++	return st->rssi_dbm < 0 && st->rssi_dbm >= sm->monitor_session.scan.cfg.threshold &&
++		(!sm->smart_floor || st->rssi_dbm * 8 >= sm->smart_floor + 64) &&
++		(sm->view.am || st->noise < radio_sm_squelch_open_below(sq));
++}
++
++static void explorer_smart_stop(radio_sm_t *sm, uint32_t hz, uint32_t now_ms)
++{
++	const struct mc_cfg *c = &sm->monitor_session.scan.cfg;
++	sm->smart_try = 0;
++	explorer_listen(sm, (hz - c->lo) / c->step, RADIO_HUNT_OFF, now_ms);
++	sm->smart_hold = true;
++	sm->smart_real = false;
++	sm->smart_heard = sm->smart_run = now_ms;
++}
++
++// One measured frequency. A strong signal opens the steps beside it too: stop on the strongest, not on the first
++static void explorer_smart_sample(radio_sm_t *sm, const radio_status_t *st, uint32_t now_ms)
++{
++	uint32_t hz = sm->monitor_session.scan.hz, tried = sm->smart_try;
++	bool open = explorer_smart_open(sm, st), passed = open && smart_ignored(hz);
++	if (!open) {
++		int now = st->rssi_dbm * 8;
++		sm->smart_floor = (int16_t)(sm->smart_floor ? sm->smart_floor + (now - sm->smart_floor) / 16 : now);
++	}
++	for (unsigned i = 0; i < 2u; ++i)
++		if (sm->smart_on[i] == hz) {
++			if (!open)
++				sm->smart_on[i] = 0;	// it can be quiet after all
++			passed |= open;
++		}
++	if (hz == sm->smart_at) {		// the edges of a passed-over signal are no signals of their own
++		if (passed && tried && st->rssi_dbm > sm->smart_dbm)
++			sm->smart_try = tried = 0;
++		if (st->rssi_dbm < sm->smart_shadow)
++			open = false;
++		sm->smart_shadow = passed ? st->rssi_dbm : -160;
++	}
++	open = open && !passed;
++	if (hz != sm->smart_at) {		// one of the learned
++		if (open)
++			explorer_smart_stop(sm, hz, now_ms);
++	} else if (tried && (!open || st->rssi_dbm <= sm->smart_dbm)) {
++		explorer_smart_stop(sm, tried, now_ms);
++	} else if (open) {
++		sm->smart_try = hz;
++		sm->smart_dbm = st->rssi_dbm;
++	}
++}
++
++// While stopped on a signal: learn it once it is real, and go on when it is over
++static void explorer_smart_wait(radio_sm_t *sm, const radio_status_t *st, uint32_t now_ms)
++{
++	uint32_t hz = sm->monitor_session.scan.hz, since = now_ms - sm->monitor_clock;
++	if (since < MONITOR_SETTLE_MS)
++		return;
++	if (explorer_smart_open(sm, st)) {
++		sm->smart_heard = now_ms;
++		if (!sm->smart_real && since >= SMART_REAL_MS) {
++			sm->smart_real = true;
++			smart_heard(hz, now_ms);
++		}
++		if (now_ms - sm->smart_run < SMART_ALWAYS_MS)
++			return;
++		sm->smart_on[1] = sm->smart_on[0];
++		sm->smart_on[0] = hz;
++	} else {
++		sm->smart_run = now_ms;
++		if (sm->smart_real ? now_ms - sm->smart_heard < SMART_STAY_MS : since < SMART_FALSE_MS)
++			return;
++	}
++	monitor_command(sm, RADIO_MONITOR_RESUME, now_ms);
++}
++
 +// A settled measurement of a band sweep, one for every tuning
 +static void explorer_sample(radio_sm_t *sm, const struct mc_sample *sample, const radio_status_t *st)
 +{
@@ -568,6 +679,14 @@ index 0000000000000000000000000000000000000000..34e06ab6b13830f95e31410bebc780db
 +	bool open = st->rssi_dbm >= scan->cfg.threshold &&
 +		(sm->view.am || st->noise < radio_sm_squelch_open_below(sq));
 +	explorer_put(sm, scan->hz, st->rssi_dbm, open);
++	if (explorer_smart(&scan->cfg)) {
++		smart_age(sm->monitor_clock);
++		explorer_smart_sample(sm, st, sm->monitor_clock);
++		if (scan->state != MC_LISTEN) {
++			changed(sm);
++			return;
++		}
++	}
 +	if (open || ++sm->sweep_held >= 4u) {	// each one published redraws the screen: a few at a time is smooth enough
 +		sm->sweep_held = 0;
 +		changed(sm);
@@ -592,6 +711,7 @@ index 0000000000000000000000000000000000000000..34e06ab6b13830f95e31410bebc780db
 +		return;
 +	bool retune = (hz != scan->hz || !scan->cfg.hop_ms) && !(hunt && sm->hunt && hz == scan->hz);
 +	sm->hunt = (uint8_t)hunt;
++	sm->smart_hold = false;			// asked for: stays until told to go on
 +	sm->hunt_dbm = -160;
 +	sm->hunt_open = false;
 +	sm->hunt_since = sm->hunt_beat = now_ms;
@@ -671,6 +791,11 @@ index 0000000000000000000000000000000000000000..34e06ab6b13830f95e31410bebc780db
 +	if (sm->hunt) {
 +		explorer_hunt(sm, &st, now_ms);
 +		return;
++	}
++	if (sm->smart_hold) {
++		explorer_smart_wait(sm, &st, now_ms);
++		if (!v->manual_audio)
++			return;
 +	}
 +	int drift = st.rssi_dbm - v->rssi_dbm;
 +	if (st.rssi_dbm < 0 && (drift >= RADIO_RSSI_DEADBAND_DB || drift <= -RADIO_RSSI_DEADBAND_DB)) {
@@ -784,16 +909,19 @@ index 9a98414f8b9f124d40bb826a274d48a2501a8567..f155eea015ad646a7c07c53eb6cdef65
      union {
          uint32_t list[MC_LIST_MAX];
 diff --git a/core/radio/radio.h b/core/radio/radio.h
-index 4f2e5cc1cb93300cd12debba8c3515afa60031a2..b81e68d96a90afa87dfbeaf302493475fe3c4331 100644
+index 4f2e5cc1cb93300cd12debba8c3515afa60031a2..ced8f2deb48680586446d6ded9d0127a7d428980 100644
 --- a/core/radio/radio.h
 +++ b/core/radio/radio.h
-@@ -465,7 +465,18 @@ typedef struct {
+@@ -465,7 +465,21 @@ typedef struct {
  #include "radio/rf_capture_type.h"
  
  enum { MONITOR_DMR_NO_CONTROL, MONITOR_DMR_CONTROL, MONITOR_DMR_TSCC };
 -enum { RADIO_MONITOR_STOP, RADIO_MONITOR_PAUSE, RADIO_MONITOR_RESUME, RADIO_MONITOR_SKIP, RADIO_MONITOR_SPECTRUM, RADIO_MONITOR_BAND_TOGGLE, RADIO_MONITOR_TO_VFO };
 +enum { RADIO_MONITOR_STOP, RADIO_MONITOR_PAUSE, RADIO_MONITOR_RESUME, RADIO_MONITOR_SKIP, RADIO_MONITOR_SPECTRUM, RADIO_MONITOR_BAND_TOGGLE, RADIO_MONITOR_TO_VFO,
-+	RADIO_MONITOR_LISTEN };	// band sweep: stop on a raster position (bits 8 up; 0xFFFF = where it is), speaker on
++	RADIO_MONITOR_LISTEN,	// band sweep: stop on a raster position (bits 8 up; 0xFFFF = where it is), speaker on
++	RADIO_MONITOR_IGNORE, RADIO_MONITOR_FORGET };	// Smart scan: never stop on this one again; forget all it has learned
++// hop_flags of a band sweep: stop on signals by itself, learn them and look at the busy ones more often (radio/smartscan.h)
++#define RADIO_SWEEP_SMART 8u
 +// Explorer tools: how the broadcast hopper picks the next frequency
 +enum { RADIO_HOP_RANDOM, RADIO_HOP_UP, RADIO_HOP_DOWN, RADIO_HOP_ORDER = 3, RADIO_HOP_STATIONS = 4 };
 +// One measured frequency of a band sweep: spectrum_first + at * spectrum_step. open: it also opened the squelch
@@ -807,7 +935,7 @@ index 4f2e5cc1cb93300cd12debba8c3515afa60031a2..b81e68d96a90afa87dfbeaf302493475
  typedef struct {
  	uint32_t hz, tg;		// tg = UINT32_MAX when unavailable; private IDs are omitted
  	int16_t rssi_dbm;
-@@ -487,6 +498,10 @@ typedef struct {
+@@ -487,6 +501,10 @@ typedef struct {
  	bool spectrum_continuous, spectrum_only;
  	int16_t spectrum_peak_dbm;
  	uint8_t spectrum_peak_bin;
@@ -818,7 +946,7 @@ index 4f2e5cc1cb93300cd12debba8c3515afa60031a2..b81e68d96a90afa87dfbeaf302493475
  } radio_monitor_view_t;
  #endif
  
-@@ -562,6 +577,7 @@ typedef struct {
+@@ -562,6 +580,7 @@ typedef struct {
  		int16_t rssi_dbm;
  		uint8_t wpm, tx_deny;
  		bool active, preview, evidence, refused, key_armed, rf_tx, rf_envelope;
@@ -826,7 +954,7 @@ index 4f2e5cc1cb93300cd12debba8c3515afa60031a2..b81e68d96a90afa87dfbeaf302493475
  	uint8_t data_rx; /* 0 Morse; 1..10 native receivers */
  		bool samples_live;
  		pc_sm_mail_t sstv_rows;
-@@ -754,6 +770,13 @@ bool radio_req_monitor_toggle(bool from_hold);	// FM latch, preserving a Monitor
+@@ -754,6 +773,13 @@ bool radio_req_monitor_toggle(bool from_hold);	// FM latch, preserving a Monitor
  #if CONFIG_MONITOR_SCAN
  bool radio_req_monitor_scan_start(uint32_t lo_hz, uint32_t hi_hz, uint32_t step_hz, int16_t threshold_dbm, uint8_t filter);
  bool radio_req_monitor_spectrum(uint32_t lo_hz, uint32_t hi_hz, uint32_t step_hz);
@@ -840,7 +968,7 @@ index 4f2e5cc1cb93300cd12debba8c3515afa60031a2..b81e68d96a90afa87dfbeaf302493475
  // Ordered, bounded list; a nonzero mask restricts protocol probes. Receive-only.
  bool radio_req_monitor_scan_list(const uint32_t *hz, uint8_t count, uint16_t mask);
  void radio_req_monitor_scan(uint8_t cmd);
-@@ -776,7 +799,12 @@ void radio_req_tone_scan(radio_tscan_cmd_t cmd);
+@@ -776,7 +802,12 @@ void radio_req_tone_scan(radio_tscan_cmd_t cmd);
  enum {
  	CW_CONFIG, CW_RX_START, CW_RX_STOP, CW_PREVIEW_CQ, CW_PREVIEW_CALL, CW_PREVIEW_73,
  	CW_KEY_DOWN, CW_KEY_UP, CW_PREVIEW_TEXT, CW_CANCEL, CW_KEY_ARM,
@@ -855,10 +983,35 @@ index 4f2e5cc1cb93300cd12debba8c3515afa60031a2..b81e68d96a90afa87dfbeaf302493475
  void radio_req_cw(uint8_t action, uint8_t wpm, uint16_t pitch_hz);
  bool radio_req_cw_text(const char *text, uint8_t len, uint8_t wpm, uint16_t pitch_hz);
 diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
-index d85bf94a9b082f788c039195219121d9cab20701..c71647b32e964bfd8910bc6a8074c3a9fd09b540 100644
+index d85bf94a9b082f788c039195219121d9cab20701..365b89dfcd907ae409f6d0561f3f1266c081ad3f 100644
 --- a/core/radio/radio_sm.c
 +++ b/core/radio/radio_sm.c
-@@ -10516,6 +10516,8 @@ static void monitor_view_update(radio_sm_t *sm)
+@@ -10445,15 +10445,22 @@ static uint32_t monitor_first(const struct mc_cfg *cfg, uint32_t from)
+ 	return result;
+ }
+ 
+-static uint32_t monitor_next(uint32_t old, const struct mc_cfg *cfg, void *ctx)
++static uint32_t explorer_smart_next(radio_sm_t *sm, const struct mc_cfg *cfg, uint32_t old);
++static uint32_t monitor_raster(uint32_t old, const struct mc_cfg *cfg)
+ {
+-	(void)ctx;
+ 	uint32_t following = 0;
+ 	if (old >= cfg->lo && old <= cfg->hi && cfg->step <= cfg->hi - old)
+ 		following = monitor_first(cfg, old + cfg->step);
+ 	return following ? following : monitor_first(cfg, cfg->lo);
+ }
+ 
++static uint32_t monitor_next(uint32_t old, const struct mc_cfg *cfg, void *ctx)
++{
++	if (cfg->band && !cfg->hop_ms && (cfg->hop_flags & RADIO_SWEEP_SMART))
++		return explorer_smart_next(ctx, cfg, old);
++	return monitor_raster(old, cfg);
++}
++
+ static bool monitor_mode_ready(const monitor_probe_t *p)
+ {
+ 	switch (p->mode) {
+@@ -10516,6 +10523,8 @@ static void monitor_view_update(radio_sm_t *sm)
  	v->copy_snapped = v->freq_copy && sm->freq_copy.locked && sm->freq_copy.snapped;
  	v->copy_delta_hz = v->freq_copy && sm->freq_copy.locked ? sm->freq_copy.delta_hz : 0;
  	v->spectrum_only = s->owns_rx && scan->cfg.spectrum_only;
@@ -867,7 +1020,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..c71647b32e964bfd8910bc6a8074c3a9
  	if (scan->peak > -160)
  		v->rssi_dbm = scan->peak;
  	changed(sm);
-@@ -10525,7 +10527,8 @@ static bool monitor_acquire(void *ctx)
+@@ -10525,7 +10534,8 @@ static bool monitor_acquire(void *ctx)
  {
  	radio_sm_t *sm = ctx;
  #if CONFIG_CW
@@ -877,17 +1030,18 @@ index d85bf94a9b082f788c039195219121d9cab20701..c71647b32e964bfd8910bc6a8074c3a9
  		return false;
  #endif
  	bool analog_rx=sm->monitor_spectrum_starting && sm->view.state==RS_RX &&
-@@ -10897,6 +10900,9 @@ static const struct mc_radio_ops monitor_ops = {
+@@ -10897,6 +10907,10 @@ static const struct mc_radio_ops monitor_ops = {
  };
  
  #include "radio/rf_capture_impl.inc"
 +static bool monitor_stop(radio_sm_t *sm, uint32_t now_ms);
 +static void monitor_close_audio(radio_sm_t *sm);
++#include "radio/smartscan.h"
 +#include "radio/explorer_sm.inc"
  
  static void monitor_spectrum_start(radio_sm_t *sm, const struct mc_cfg *cfg, bool started)
  {
-@@ -10909,6 +10915,12 @@ static void monitor_spectrum_start(radio_sm_t *sm, const struct mc_cfg *cfg, boo
+@@ -10909,6 +10923,12 @@ static void monitor_spectrum_start(radio_sm_t *sm, const struct mc_cfg *cfg, boo
  	memset(v->spectrum_row, 0, sizeof v->spectrum_row);
  	if (!started || cfg->auto_digital || cfg->list_count || !cfg->step || cfg->hi <= cfg->lo)
  		return;
@@ -900,7 +1054,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..c71647b32e964bfd8910bc6a8074c3a9
  	uint32_t span = cfg->hi - cfg->lo;
  	if (span / cfg->step > 64u || span / cfg->step < 1u ||
  	    !rf_capture_reset(&sm->monitor_spectrum, cfg->lo, cfg->step))
-@@ -10927,7 +10939,10 @@ bool radio_sm_monitor_start(radio_sm_t *sm, const struct mc_cfg *requested, uint
+@@ -10927,7 +10947,10 @@ bool radio_sm_monitor_start(radio_sm_t *sm, const struct mc_cfg *requested, uint
      bool rezoom=session->owns_rx;
      if(rezoom && (!requested->spectrum_only || !session->scan.cfg.spectrum_only || session->restore_fault))
          return false;
@@ -912,7 +1066,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..c71647b32e964bfd8910bc6a8074c3a9
          uint32_t lo=requested->lo,hi=requested->hi,step=requested->step;
          uint32_t center=rezoom?sm->monitor_saved_ch.rx_hz:sm->view.ch.rx_hz;
          if(requested->auto_digital || requested->list_count || requested->filter!=MC_ANALOG ||
-@@ -10968,6 +10983,7 @@ bool radio_sm_monitor_start(radio_sm_t *sm, const struct mc_cfg *requested, uint
+@@ -10968,6 +10991,7 @@ bool radio_sm_monitor_start(radio_sm_t *sm, const struct mc_cfg *requested, uint
          mc_session_start(session,&cfg,now_ms,&monitor_ops,sm);
      sm->monitor_spectrum_starting=false;
  	monitor_spectrum_start(sm, &cfg, action == MC_TUNE);
@@ -920,7 +1074,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..c71647b32e964bfd8910bc6a8074c3a9
  	monitor_view_update(sm);
  	return action == MC_TUNE;
  }
-@@ -11017,6 +11033,10 @@ static void monitor_next_scan_stop(radio_sm_t *sm, uint32_t now_ms)
+@@ -11017,6 +11041,10 @@ static void monitor_next_scan_stop(radio_sm_t *sm, uint32_t now_ms)
  
  static void monitor_command(radio_sm_t *sm, int32_t cmd, uint32_t now_ms)
  {
@@ -931,7 +1085,26 @@ index d85bf94a9b082f788c039195219121d9cab20701..c71647b32e964bfd8910bc6a8074c3a9
  	if (cmd == RADIO_MONITOR_SPECTRUM) {
  		struct mc_session *session = &sm->monitor_session;
  		radio_monitor_view_t *v = &sm->view.monitor_scan;
-@@ -11109,7 +11129,7 @@ static void monitor_listen_key(radio_sm_t *sm, bool down, uint32_t now_ms)
+@@ -11050,6 +11078,18 @@ static void monitor_command(radio_sm_t *sm, int32_t cmd, uint32_t now_ms)
+ 	struct mc_session *s = &sm->monitor_session;
+ 	if (!s->owns_rx || s->restore_fault)
+ 		return;
++	if (cmd == RADIO_MONITOR_IGNORE || cmd == RADIO_MONITOR_FORGET) {
++		if (!explorer_smart(&s->scan.cfg))
++			return;
++		if (cmd == RADIO_MONITOR_FORGET) {
++			smart_forget();
++			return;
++		}
++		if (!sm->view.monitor_scan.manual_audio)
++			return;
++		smart_ignore(s->scan.hz);
++		cmd = RADIO_MONITOR_RESUME;
++	}
+ 	sm->monitor_clock = now_ms;
+ 	if (cmd == RADIO_MONITOR_PAUSE) {
+ 		if (s->scan.cfg.filter == MC_FREQ_COPY)
+@@ -11109,7 +11149,7 @@ static void monitor_listen_key(radio_sm_t *sm, bool down, uint32_t now_ms)
  {
  	struct mc_session *s = &sm->monitor_session;
  	struct mc_scan *scan = &s->scan;
@@ -940,7 +1113,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..c71647b32e964bfd8910bc6a8074c3a9
  		return;
  	bool listening = sm->view.monitor_scan.manual_audio;
  	if (down == listening)
-@@ -11378,8 +11398,18 @@ static void monitor_tick(radio_sm_t *sm, uint32_t now_ms)
+@@ -11378,8 +11418,18 @@ static void monitor_tick(radio_sm_t *sm, uint32_t now_ms)
  {
  	struct mc_session *session = &sm->monitor_session;
  	struct mc_scan *scan = &session->scan;
@@ -959,16 +1132,19 @@ index d85bf94a9b082f788c039195219121d9cab20701..c71647b32e964bfd8910bc6a8074c3a9
  	if (scan->cfg.filter == MC_FREQ_COPY) {
  		monitor_copy_tick(sm, now_ms);
  		return;
-@@ -11488,6 +11518,8 @@ static void monitor_tick(radio_sm_t *sm, uint32_t now_ms)
+@@ -11488,6 +11538,11 @@ static void monitor_tick(radio_sm_t *sm, uint32_t now_ms)
  		v->spectrum_peak_bin=sm->monitor_spectrum.row_peak_bin;
  		changed(sm);
  	}
-+	if (session->owns_rx && scan->cfg.band && scan->state == MC_LISTEN)
++	if (session->owns_rx && scan->cfg.band && scan->state == MC_LISTEN) {
 +		explorer_sample(sm, &sample, &st);
++		if (scan->state != MC_LISTEN)
++			return;		// Smart scan stopped on it
++	}
  	if (scan->state == MC_VERIFY && sm->monitor_probe < MONITOR_PROBES &&
  	    now_ms - sm->monitor_probe_ms >= MONITOR_SETTLE_MS) {
  		sample.evidence = monitor_evidence(sm, &st, now_ms);
-@@ -11567,6 +11599,8 @@ static void monitor_tick(radio_sm_t *sm, uint32_t now_ms)
+@@ -11567,6 +11622,8 @@ static void monitor_tick(radio_sm_t *sm, uint32_t now_ms)
  #include "radio/pc_aw_impl.inc"
  #include "hal_baseband.h"
  #include "radio/pc_paging_impl.inc"
@@ -977,7 +1153,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..c71647b32e964bfd8910bc6a8074c3a9
  
  static void cw_receive_stop(radio_sm_t *sm)
  {
-@@ -11631,9 +11665,24 @@ static bool cw_tool_available(const radio_sm_t *sm)
+@@ -11631,9 +11688,24 @@ static bool cw_tool_available(const radio_sm_t *sm)
  
  static bool cw_tool_in_use(const radio_sm_t *sm)
  {
@@ -1003,7 +1179,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..c71647b32e964bfd8910bc6a8074c3a9
  static void cw_rf_stop(radio_sm_t *sm, uint32_t now_ms)
  {
  	if (!sm->view.cw.rf_tx)
-@@ -11651,6 +11700,10 @@ static void cw_rf_stop(radio_sm_t *sm, uint32_t now_ms)
+@@ -11651,6 +11723,10 @@ static void cw_rf_stop(radio_sm_t *sm, uint32_t now_ms)
  	}
  	sm->view.cw.rf_tx = false;
  	sm->cw_rf_key = false;
@@ -1014,7 +1190,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..c71647b32e964bfd8910bc6a8074c3a9
  	changed(sm);
  }
  
-@@ -11659,6 +11712,13 @@ static void cw_tool_stop(radio_sm_t *sm, uint32_t now_ms)
+@@ -11659,6 +11735,13 @@ static void cw_tool_stop(radio_sm_t *sm, uint32_t now_ms)
  	cw_rf_stop(sm, now_ms);
  	cw_receive_stop(sm);
  	beep_morse_cancel();
@@ -1028,7 +1204,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..c71647b32e964bfd8910bc6a8074c3a9
  	sm->view.cw.preview = false;
  	sm->view.cw.key_armed = false;
  	sm->view.cw.evidence = false;
-@@ -11693,7 +11753,7 @@ static void cw_tool_preview(radio_sm_t *sm, const char *text, uint8_t len)
+@@ -11693,7 +11776,7 @@ static void cw_tool_preview(radio_sm_t *sm, const char *text, uint8_t len)
  
  void radio_sm_cw_text(radio_sm_t *sm, const char *text, uint8_t len, uint32_t control)
  {
@@ -1037,7 +1213,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..c71647b32e964bfd8910bc6a8074c3a9
  		return;
  #if CONFIG_MONITOR_SCAN
  	if (sm->monitor_session.owns_rx)
-@@ -11710,14 +11770,25 @@ void radio_sm_cw_text(radio_sm_t *sm, const char *text, uint8_t len, uint32_t co
+@@ -11710,14 +11793,25 @@ void radio_sm_cw_text(radio_sm_t *sm, const char *text, uint8_t len, uint32_t co
  
  // F2A: use the existing FM tone generator, with silent carrier in gaps.
  // This is not A1A and must never fall back to a live microphone.
@@ -1065,7 +1241,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..c71647b32e964bfd8910bc6a8074c3a9
  	    reason != TXDENY_NONE) {
  		sm->view.cw.refused = true;
  		changed(sm);
-@@ -11743,19 +11814,180 @@ static void cw_rf_begin(radio_sm_t *sm, const char *text, uint8_t len, uint32_t
+@@ -11743,19 +11837,180 @@ static void cw_rf_begin(radio_sm_t *sm, const char *text, uint8_t len, uint32_t
  	const channel_t *ch = &sm->view.ch;
  	const subtone_t *access = sm->view.talkaround ? &ch->rx_tone : &ch->tx_tone;
  	if (!key_tx(sm, radio_tx_frequency(&sm->view), (radio_bw_t)ch->bw, sm->view.power, access) ||
@@ -1249,7 +1425,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..c71647b32e964bfd8910bc6a8074c3a9
  static void data_tx_begin(radio_sm_t *sm, const char *text, uint8_t len, uint8_t mode, uint8_t preset, uint32_t now_ms)
  {
  	static const uint16_t rt_baud[5]  = { 45u,   45u,   45u,   50u,   100u };
-@@ -11822,7 +12054,7 @@ static void data_tx_begin(radio_sm_t *sm, const char *text, uint8_t len, uint8_t
+@@ -11822,7 +12077,7 @@ static void data_tx_begin(radio_sm_t *sm, const char *text, uint8_t len, uint8_t
  
  void radio_sm_cw_send_text(radio_sm_t *sm, const char *text, uint8_t len, uint32_t control, uint32_t now_ms)
  {
@@ -1258,7 +1434,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..c71647b32e964bfd8910bc6a8074c3a9
  		return;
  	uint16_t tag = (uint16_t)(control >> 16);
  	if (tag == 1u || tag == 2u) {
-@@ -11835,8 +12067,33 @@ void radio_sm_cw_send_text(radio_sm_t *sm, const char *text, uint8_t len, uint32
+@@ -11835,8 +12090,33 @@ void radio_sm_cw_send_text(radio_sm_t *sm, const char *text, uint8_t len, uint32
  
  static void cw_tool_request(radio_sm_t *sm, uint32_t control, uint32_t now_ms)
  {
@@ -1293,7 +1469,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..c71647b32e964bfd8910bc6a8074c3a9
  	cw_tool_config(sm, control);
  	sm->view.cw.refused = false;
  	sm->view.cw.tx_deny = TXDENY_NONE;
-@@ -11945,6 +12202,16 @@ static void cw_tool_request(radio_sm_t *sm, uint32_t control, uint32_t now_ms)
+@@ -11945,6 +12225,16 @@ static void cw_tool_request(radio_sm_t *sm, uint32_t control, uint32_t now_ms)
  		beep_morse_cancel();
  		sm->view.cw.preview = false;
  		break;
@@ -1310,7 +1486,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..c71647b32e964bfd8910bc6a8074c3a9
  	case CW_SEND_CQ:
  		cw_rf_begin(sm, "CQ CQ", 5, now_ms);
  		break;
-@@ -12166,6 +12433,12 @@ static void cw_tool_tick(radio_sm_t *sm, uint32_t now_ms)
+@@ -12166,6 +12456,12 @@ static void cw_tool_tick(radio_sm_t *sm, uint32_t now_ms)
  				cw_rf_stop(sm, now_ms);
  			return;
  		}
@@ -1323,7 +1499,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..c71647b32e964bfd8910bc6a8074c3a9
  		bool key = morse_poll(&sm->cw_rf, now_ms);
  		if (key != sm->cw_rf_key) {
  			if (!board.radio->tx_tone_key(key)) {
-@@ -12180,12 +12453,28 @@ static void cw_tool_tick(radio_sm_t *sm, uint32_t now_ms)
+@@ -12180,12 +12476,28 @@ static void cw_tool_tick(radio_sm_t *sm, uint32_t now_ms)
  			cw_rf_stop(sm, now_ms);
  		return;
  	}
@@ -1353,10 +1529,10 @@ index d85bf94a9b082f788c039195219121d9cab20701..c71647b32e964bfd8910bc6a8074c3a9
  		sm->view.cw.preview = false;
  		changed(sm);
 diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
-index f31759b56986d967e6ca11ab31ab15b5ce3e3e8e..fc8cd6001d832dbebd4f5dce9f0edc5f11e21035 100644
+index f31759b56986d967e6ca11ab31ab15b5ce3e3e8e..6a460c413ff564d29d4b0cf6b3270ce002b479dc 100644
 --- a/core/radio/radio_sm.h
 +++ b/core/radio/radio_sm.h
-@@ -357,6 +357,15 @@ typedef struct {
+@@ -357,6 +357,24 @@ typedef struct {
  	struct mc_session monitor_session;
  	freq_copy_t freq_copy;
  	rf_capture_t monitor_spectrum;
@@ -1368,11 +1544,20 @@ index f31759b56986d967e6ca11ab31ab15b5ce3e3e8e..fc8cd6001d832dbebd4f5dce9f0edc5f
 +	bool hunt_open;
 +	uint32_t hunt_since, hunt_beat, hunt_beats;
 +	bool hop_ready;
++	// Smart scan
++	bool smart_hold, smart_real;	// stopped by itself; and it was no false alarm
++	uint8_t smart_steps;		// raster steps since the last look at a learned frequency
++	int16_t smart_floor;		// the band's noise in 1/8 dBm, 0 unknown
++	int16_t smart_dbm;
++	int16_t smart_shadow;		// the level of a passed-over signal on the step before, which also shows here
++	uint32_t smart_at, smart_try;	// where the raster is, and a signal found there whose neighbor may be stronger
++	uint32_t smart_heard, smart_run;	// signal last seen; without a break since
++	uint32_t smart_on[2];		// always on the air (found so lately): passed over until seen quiet
 +	uint8_t hop_weak[32];		// raster positions of the broadcast band without a station, skipped in its stations mode
  	channel_t monitor_saved_ch;
  	uint32_t monitor_probe_ms, monitor_clock;
  	uint32_t monitor_hold_clear_ms;
-@@ -718,6 +727,9 @@ typedef struct {
+@@ -718,6 +736,9 @@ typedef struct {
  	uint32_t cw_rf_start_ms;
  	bool cw_rf_key;
  	uint8_t data_tx_mode;
@@ -1429,17 +1614,787 @@ index 3ba9aef27aef3fbd181049f46b4d275b5d29cb21..29616c1abea987fe189482bfdab5a53d
  bool radio_req_monitor_scan_list(const uint32_t *hz, uint8_t count, uint16_t mask)
  {
  	if (!requests || !view_lock || !hz || !count || count > MC_LIST_MAX)
-diff --git a/core/ui/explorer_ui.inc b/core/ui/explorer_ui.inc
+diff --git a/core/radio/smartscan.c b/core/radio/smartscan.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..97d7c031a8afeaa980a119d6d81724d579d21603
+index 0000000000000000000000000000000000000000..a5db980e4266816daad73bc3d9b3b2e5d9a7b478
 --- /dev/null
-+++ b/core/ui/explorer_ui.inc
-@@ -0,0 +1,1490 @@
++++ b/core/radio/smartscan.c
+@@ -0,0 +1,127 @@
 +/* SPDX-License-Identifier: GPL-3.0-or-later */
 +/* Copyright (c) 2026 Tyrell */
-+/* Explorer tools: Band waterfall, Night watch, Spirit box and Signal hunter. Those are receive only: the radio's monitor session blocks every
++#include <string.h>
++#include "radio/smartscan.h"
++
++#define SMART_COOL_MS 600000u
++
++_Static_assert(sizeof(smart_entry_t) == 8, "stored as it is");
++smart_entry_t smart_table[SMART_MAX];
++static uint32_t last_ms[SMART_MAX];
++static int16_t credit[SMART_MAX];
++static uint32_t heard_bits, cooled_ms;
++
++static int find(uint32_t hz)
++{
++	for (unsigned i = 0; i < SMART_MAX && smart_table[i].hz; ++i)
++		if (smart_table[i].hz == hz)
++			return (int)i;
++	return -1;
++}
++
++// From 2 for something heard once long ago to 33 for the busiest
++unsigned smart_weight(const smart_entry_t *e)
++{
++	unsigned w = 1u + e->heat / 16u;
++	for (unsigned n = e->count; n; n >>= 1)
++		++w;
++	return w;
++}
++
++static unsigned place(uint32_t hz)
++{
++	int at = find(hz);
++	if (at >= 0)
++		return (unsigned)at;
++	unsigned i = 0, least = SMART_MAX;
++	for (; i < SMART_MAX && smart_table[i].hz; ++i)
++		if (!(smart_table[i].flags & SMART_IGNORE) &&
++		    (least == SMART_MAX || smart_weight(&smart_table[i]) < smart_weight(&smart_table[least])))
++			least = i;
++	if (i == SMART_MAX)			// full: the least used makes room
++		i = least < SMART_MAX ? least : 0;
++	smart_table[i] = (smart_entry_t){ .hz = hz };
++	credit[i] = 0;
++	heard_bits &= ~(1u << i);
++	return i;
++}
++
++void smart_heard(uint32_t hz, uint32_t now_ms)
++{
++	unsigned i = place(hz);
++	smart_entry_t *e = &smart_table[i];
++	if (e->count < UINT16_MAX)
++		++e->count;
++	e->heat = (uint8_t)(e->heat + (255u - e->heat + 3u) / 4u);
++	last_ms[i] = now_ms;
++	heard_bits |= 1u << i;
++}
++
++void smart_ignore(uint32_t hz)
++{
++	smart_table[place(hz)].flags |= SMART_IGNORE;
++}
++
++bool smart_ignored(uint32_t hz)
++{
++	int i = find(hz);
++	return i >= 0 && (smart_table[i].flags & SMART_IGNORE);
++}
++
++void smart_forget(void)
++{
++	memset(smart_table, 0, sizeof smart_table);
++	memset(credit, 0, sizeof credit);
++	heard_bits = 0;
++}
++
++void smart_age(uint32_t now_ms)
++{
++	if (now_ms - cooled_ms < SMART_COOL_MS)
++		return;
++	cooled_ms = now_ms;
++	for (unsigned i = 0; i < SMART_MAX; ++i)
++		smart_table[i].heat = (uint8_t)(smart_table[i].heat - (smart_table[i].heat + 7u) / 8u);
++}
++
++// Each candidate gains its weight, the richest is chosen and pays for all of them: turns in proportion, evenly spread
++uint32_t smart_pick(uint32_t lo, uint32_t hi, uint32_t step)
++{
++	int best = -1, sum = 0;
++	for (unsigned i = 0; i < SMART_MAX && smart_table[i].hz; ++i) {
++		const smart_entry_t *e = &smart_table[i];
++		if (e->hz < lo || e->hz > hi || (e->hz - lo) % step || (e->flags & SMART_IGNORE))
++			continue;
++		int w = (int)smart_weight(e);
++		sum += w;
++		credit[i] = (int16_t)(credit[i] + w);
++		if (best < 0 || credit[i] > credit[best])
++			best = (int)i;
++	}
++	if (best < 0)
++		return 0;
++	credit[best] = (int16_t)(credit[best] - sum);
++	return smart_table[best].hz;
++}
++
++bool smart_last(unsigned i, uint32_t *ms)
++{
++	*ms = last_ms[i];
++	return heard_bits >> i & 1u;
++}
++
++void smart_check(void)
++{
++	unsigned n = 0;
++	for (unsigned i = 0; i < SMART_MAX; ++i) {
++		smart_entry_t e = smart_table[i];
++		bool good = e.hz >= 18000000u && e.hz <= 1300000000u && (e.count || e.flags) && !(e.flags & ~SMART_IGNORE);
++		for (unsigned k = 0; k < n; ++k)
++			good = good && smart_table[k].hz != e.hz;
++		if (good)
++			smart_table[n++] = e;
++	}
++	memset(&smart_table[n], 0, (SMART_MAX - n) * sizeof smart_table[0]);
++	memset(credit, 0, sizeof credit);
++	heard_bits = 0;
++}
+diff --git a/core/radio/smartscan.h b/core/radio/smartscan.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..46b676888dbece03e22eb938624b4881cd758789
+--- /dev/null
++++ b/core/radio/smartscan.h
+@@ -0,0 +1,37 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++/* Copyright (c) 2026 Tyrell */
++/* What Smart scan has learned: the frequencies heard here, how often, and how busy each one is lately. It says which of
++ * them to look at next, busy ones more often. The radio task alone changes it; the screen reads it. core/settings keeps
++ * the table in its log, so it survives switching off. */
++#ifndef RADIO_SMARTSCAN_H
++#define RADIO_SMARTSCAN_H
++
++#include <stdint.h>
++#include <stdbool.h>
++
++#define SMART_MAX 24u
++#define SMART_IGNORE 1u			// the user's choice: never stop there
++typedef struct {
++	uint32_t hz;			// 0: a free place; the used ones come first
++	uint16_t count;			// transmissions heard, ever
++	uint8_t heat;			// how busy lately: rises with each one, fades with time
++	uint8_t flags;
++} smart_entry_t;
++
++extern smart_entry_t smart_table[SMART_MAX];
++
++void smart_heard(uint32_t hz, uint32_t now_ms);
++void smart_ignore(uint32_t hz);
++bool smart_ignored(uint32_t hz);
++void smart_forget(void);
++// Every so often while scanning: what is no longer heard cools down
++void smart_age(uint32_t now_ms);
++// The one to look at next within lo..hi and on the raster, 0 without any. Each gets its turn in proportion to its weight
++uint32_t smart_pick(uint32_t lo, uint32_t hi, uint32_t step);
++unsigned smart_weight(const smart_entry_t *e);
++// When entry i was heard last; false: not since the radio was switched on
++bool smart_last(unsigned i, uint32_t *ms);
++// After loading: drops what cannot be a record of ours
++void smart_check(void);
++
++#endif
+diff --git a/core/satellite/globe.c b/core/satellite/globe.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..241fac32cd09472d1dbcce9acf34dcd2c5f0c6fc
+--- /dev/null
++++ b/core/satellite/globe.c
+@@ -0,0 +1,131 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++/* Copyright (c) 2026 Tyrell */
++#include "satellite/globe.h"
++#include "satellite/globe_map.h"
++
++static const int16_t quarter[] = { 0, 804, 1606, 2404, 3196, 3981, 4756, 5520, 6270, 7005, 7723, 8423, 9102, 9760, 10394, 11003,
++	11585, 12140, 12665, 13160, 13623, 14053, 14449, 14811, 15137, 15426, 15679, 15893, 16069, 16207, 16305, 16364, 16384 };
++
++int globe_sin(unsigned angle)
++{
++	unsigned a = angle & 16383u;
++	if (angle & 16384u)
++		a = 16384u - a;
++	unsigned i = a >> 9, f = a & 511u;
++	int v = quarter[i];
++	if (f)
++		v += ((quarter[i + 1u] - v) * (int)f + 256) >> 9;
++	return angle & 32768u ? -v : v;
++}
++
++// Within a quarter of a degree
++unsigned globe_atan2(int y, int x)
++{
++	int ax = x < 0 ? -x : x, ay = y < 0 ? -y : y;
++	if (!ax && !ay)
++		return 0;
++	int r = ax > ay ? ay * 4096 / ax : ax * 4096 / ay;
++	int a = (r * 8192 + 2847 * (r * (4096 - r) >> 12)) >> 12;
++	if (ay > ax)
++		a = 16384 - a;
++	if (x < 0)
++		a = 32768 - a;
++	return (unsigned)(y < 0 ? -a : a) & 65535u;
++}
++
++unsigned globe_root(uint32_t v)
++{
++	uint32_t r = 0, bit = 1u << 30;
++	while (bit > v)
++		bit >>= 2;
++	for (; bit; bit >>= 2) {
++		if (v >= r + bit) {
++			v -= r + bit;
++			r = (r >> 1) + bit;
++		} else {
++			r >>= 1;
++		}
++	}
++	return r;
++}
++
++void globe_up(int16_t out[3], int lat, unsigned lon)
++{
++	int c = globe_cos((unsigned)lat);
++	out[0] = (int16_t)(c * globe_cos(lon) / GLOBE_ONE);
++	out[1] = (int16_t)(c * globe_sin(lon) / GLOBE_ONE);
++	out[2] = (int16_t)globe_sin((unsigned)lat);
++}
++
++void globe_look(globe_view_t *v, int lat, unsigned lon)
++{
++	int s = globe_sin((unsigned)lat);
++	v->m[0][0] = (int16_t)-globe_sin(lon);
++	v->m[0][1] = (int16_t)globe_cos(lon);
++	v->m[0][2] = 0;
++	v->m[1][0] = (int16_t)(-s * globe_cos(lon) / GLOBE_ONE);
++	v->m[1][1] = (int16_t)(-s * globe_sin(lon) / GLOBE_ONE);
++	v->m[1][2] = (int16_t)globe_cos((unsigned)lat);
++	globe_up(v->m[2], lat, lon);
++}
++
++static unsigned cell(unsigned x, unsigned y)
++{
++	unsigned i = y * GLOBE_MAP_W + x % GLOBE_MAP_W;
++	return globe_map[i / 4u] >> (i % 4u * 2u) & 3u;
++}
++
++unsigned globe_land(const int e[3])
++{
++	// Cell middles are at whole numbers, in 1/256: half a cell back from the edges
++	unsigned lon = (globe_atan2(e[1], e[0]) + 32768u) & 65535u;
++	unsigned x = lon * GLOBE_MAP_W / 256u + GLOBE_MAP_W * 256u - 128u;
++	int y = (GLOBE_ONE - e[2]) * (int)GLOBE_MAP_H / 128 - 128;
++	if (y < 0)
++		y = 0;
++	if (y > (int)(GLOBE_MAP_H - 1u) * 256)
++		y = (int)(GLOBE_MAP_H - 1u) * 256;
++	unsigned cx = x >> 8, fx = x & 255u, cy = (unsigned)y >> 8, fy = (unsigned)y & 255u, below = cy + 1u < GLOBE_MAP_H ? cy + 1u : cy;
++	unsigned top = cell(cx, cy) * (256u - fx) + cell(cx + 1u, cy) * fx;
++	unsigned low = cell(cx, below) * (256u - fx) + cell(cx + 1u, below) * fx;
++	return (top * (256u - fy) + low * fy) * 85u >> 16;
++}
++
++void globe_sun(int16_t out[3], int64_t utc_s)
++{
++	// Mean longitude and anomaly since 2000-01-01 12:00, in 1/65536 of a turn
++	int32_t t = (int32_t)(utc_s - INT64_C(946728000));
++	int32_t days = t / 86400, rest = t % 86400;
++	uint32_t year = (uint32_t)(((int64_t)days * 86400 + rest) * 65536 / 31556952);
++	unsigned mean = (51060u + year) & 65535u, anomaly = (65087u + year) & 65535u;
++	unsigned lon = mean + (unsigned)(349 * globe_sin(anomaly) / GLOBE_ONE);	// 1.915 degrees
++	int s = globe_sin(lon), z = s * 6518 / GLOBE_ONE;			// the axis leans 23.44 degrees
++	int y = s * 15032 / GLOBE_ONE, x = globe_cos(lon);
++	// Greenwich's own turn: at noon the mean sun is over it
++	unsigned turn = (mean + (unsigned)((int64_t)rest * 65536 / 86400)) & 65535u;
++	int c = globe_cos(turn), n = globe_sin(turn);
++	out[0] = (int16_t)((x * c + y * n) / GLOBE_ONE);
++	out[1] = (int16_t)((y * c - x * n) / GLOBE_ONE);
++	out[2] = (int16_t)z;
++}
++
++void globe_place(int16_t out[3], const int32_t m[3])
++{
++	for (unsigned i = 0; i < 3u; ++i) {
++		int32_t v = (int32_t)((int64_t)m[i] * 43146 >> 26);
++		out[i] = (int16_t)(v > 32767 ? 32767 : v < -32767 ? -32767 : v);
++	}
++}
++
++void globe_turn(int16_t out[3], const int16_t in[3], unsigned by)
++{
++	int c = globe_cos(by), s = globe_sin(by), x = in[0], y = in[1];
++	out[0] = (int16_t)((x * c - y * s) / GLOBE_ONE);
++	out[1] = (int16_t)((x * s + y * c) / GLOBE_ONE);
++	out[2] = in[2];
++}
++
++bool globe_sees(const int16_t up[3], const int16_t sat[3])
++{
++	return (up[0] * sat[0] + up[1] * sat[1] + up[2] * sat[2]) / GLOBE_ONE > GLOBE_R;
++}
+diff --git a/core/satellite/globe.h b/core/satellite/globe.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d3526c85344fd19d46ea8bf879a7e1ed7b30c151
+--- /dev/null
++++ b/core/satellite/globe.h
+@@ -0,0 +1,35 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++/* Copyright (c) 2026 Tyrell */
++/* The Live globe's geometry in integers. Angles: 65536 to the turn. Directions: 16384 is one. Positions: GLOBE_R is the
++ * Earth's radius, x toward 0 E, y toward 90 E, z north. */
++#ifndef SATELLITE_GLOBE_H
++#define SATELLITE_GLOBE_H
++
++#include <stdint.h>
++#include <stdbool.h>
++
++#define GLOBE_ONE 16384
++#define GLOBE_R 4096
++#define GLOBE_EARTH_M 6371000
++
++typedef struct { int16_t m[3][3]; } globe_view_t;	// the Earth's axes seen from the front: right, up, toward the eye
++
++int globe_sin(unsigned angle);
++static inline int globe_cos(unsigned angle) { return globe_sin(angle + 16384u); }
++unsigned globe_atan2(int y, int x);
++unsigned globe_root(uint32_t v);
++// The direction straight up at a place
++void globe_up(int16_t out[3], int lat, unsigned lon);
++void globe_look(globe_view_t *v, int lat, unsigned lon);
++// 0 water .. 255 land, smooth between the map's cells. e: a direction from the Earth's center
++unsigned globe_land(const int e[3]);
++// Toward the sun at a time (UTC seconds since 1970), good to about a degree
++void globe_sun(int16_t out[3], int64_t utc_s);
++// A position in meters from the Earth's center as the globe's units; far ones are cut to 8 radii
++void globe_place(int16_t out[3], const int32_t m[3]);
++// Turns a position about the Earth's axis
++void globe_turn(int16_t out[3], const int16_t in[3], unsigned by);
++// Whether something there is above the horizon of a place (up: its globe_up)
++bool globe_sees(const int16_t up[3], const int16_t sat[3]);
++
++#endif
+diff --git a/core/satellite/globe_map.h b/core/satellite/globe_map.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..167f2c8f026ab060c25a1726a0c02278d50e3632
+--- /dev/null
++++ b/core/satellite/globe_map.h
+@@ -0,0 +1,224 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++/* Copyright (c) 2026 Tyrell */
++/* Land, two bits a cell (0 water .. 3 land), first cell in the low bits: 180 columns from 180 W eastward, 96 rows from
++ * the north pole, even in sin(latitude). Simplified outlines drawn by hand for this file. */
++#define GLOBE_MAP_W 180u
++#define GLOBE_MAP_H 96u
++static const uint8_t globe_map[] = {
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xa9, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa,
++	0x01, 0x00, 0x00, 0x00, 0x54, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x15, 0x00, 0x00, 0x00, 0xa4, 0x5a, 0x40, 0x95,
++	0xfe, 0xff, 0xff, 0xff, 0xff, 0x01, 0x00, 0x00, 0x00, 0x54, 0x00, 0x00, 0x00, 0x00, 0x50, 0x56, 0x00, 0x40, 0x55, 0xaa,
++	0xbe, 0x16, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x50, 0x55, 0x01, 0x00, 0x40, 0x9a, 0xff, 0x0b,
++	0x80, 0xe5, 0xff, 0x1a, 0x00, 0xe4, 0xff, 0xff, 0xff, 0x6f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x55, 0x01, 0x00, 0x00, 0x65,
++	0x40, 0xaa, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xbf, 0xaa, 0xaa, 0xaa, 0x5a, 0x05, 0x00, 0x00, 0x5a, 0x90, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xab, 0xff, 0xab, 0xea, 0xff, 0x56, 0xfe, 0x1b, 0xc0, 0xff, 0xff, 0x6b, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8,
++	0xff, 0xbf, 0x46, 0xaa, 0xea, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0xaa, 0x91, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x6f, 0x40, 0xfe, 0x1f, 0x00, 0xfe, 0x5f, 0x00, 0xd0,
++	0x2f, 0x00, 0x00, 0x90, 0xff, 0xf6, 0xbf, 0xe5, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x40, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 0x80, 0x45, 0x05,
++	0x00, 0xf8, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x7f, 0xf8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x2f, 0x00, 0x00, 0xfe, 0x6f, 0x95, 0xfa, 0xff, 0xff, 0xff, 0xff,
++	0x3f, 0x00, 0x80, 0xff, 0x0a, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfd, 0x3f, 0xf4, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xaf, 0xa5, 0x6a, 0x00, 0x00, 0x00, 0xe4, 0x02, 0x00,
++	0x80, 0xff, 0xff, 0xff, 0xff, 0xbf, 0x06, 0x80, 0xff, 0x2f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x02, 0x60, 0x1f,
++	0xf4, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xbf, 0x01, 0x00, 0x7e, 0x00, 0x00,
++	0x00, 0x00, 0x15, 0x00, 0x00, 0x00, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xbf, 0xd2, 0xff, 0xff, 0x01, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x54, 0x0b, 0x70, 0x44, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x1f,
++	0x00, 0x00, 0x2f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xe7, 0xff, 0xff,
++	0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3c, 0x2e, 0xf9, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xbf, 0x04, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf4, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0x17, 0x00, 0x00, 0x00, 0x00, 0x00, 0x44, 0xaf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x0a, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x40, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x06, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x09, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xd6, 0xff, 0xff, 0x0b, 0x79, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0xff, 0xff, 0xff, 0xff, 0x6f, 0xfa, 0xff, 0x6f,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfc, 0xff, 0xff, 0xff, 0xbb, 0xfd, 0x2f, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0xff, 0xff, 0xff,
++	0xff, 0x9f, 0xf6, 0xbf, 0x19, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfc, 0xeb, 0xf6, 0xff, 0x02, 0xfc, 0x4b, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x0f, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x40, 0xff, 0xff, 0xff, 0xff, 0xef, 0xff, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf4, 0xff, 0x50, 0x87,
++	0xff, 0x01, 0xf0, 0x0b, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f, 0x01, 0x1f, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x1b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0xf8, 0x7f, 0x20, 0x5d, 0xaf, 0xaa, 0xff, 0x1f, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x1f, 0x00,
++	0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x1f, 0x20, 0x14, 0x8f, 0xff, 0xff, 0x2f, 0xfc, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0x9b, 0x0e, 0x40, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfd, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x0b, 0x00, 0x09, 0x4e, 0xff, 0xff, 0x3f, 0xfc,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x07, 0x1c, 0xc0, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0xfc, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xa0, 0x91, 0x7f, 0x00,
++	0x00, 0xa5, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f, 0x28, 0xf4, 0x01, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf4, 0xff, 0xff, 0xff, 0xff, 0xbf, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0xc0, 0xfa, 0x7f, 0x00, 0x00, 0x40, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x0f, 0x04, 0xbe,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xd0, 0xff, 0xff, 0xff, 0xff, 0x2f, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe0, 0xff, 0xff, 0x01, 0x00, 0x80, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0x1f, 0x80, 0x1a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xff, 0xff,
++	0xff, 0xff, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf4, 0xff, 0xff, 0x1b, 0x1b, 0xc0, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x2f, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x40, 0xfb, 0xff, 0xff, 0xff, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfc, 0xff, 0xff, 0xff,
++	0xff, 0xdf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfb, 0xff, 0x6f, 0xaa, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xaf, 0xff, 0x5f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xdd, 0xff, 0x0b, 0x00, 0x09, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0xff, 0xff, 0xff, 0xff, 0xff, 0xbf, 0xff, 0x2f, 0xf8, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0x2f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x98, 0xff,
++	0x07, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xbf, 0xff, 0x3f, 0x90,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x60, 0xff, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xd0, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xbf, 0xfe, 0xbf, 0x24, 0xe4, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0xfe, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0xe0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xff, 0x7f, 0x40, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x12, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfc, 0x07, 0x00, 0x29, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe, 0xff, 0xbf, 0x00, 0xfe, 0xff, 0xbf, 0xff,
++	0xff, 0x7f, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8,
++	0x0b, 0x14, 0xbd, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf4, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfa, 0xff, 0x7f,
++	0x00, 0xfc, 0xff, 0x0b, 0xff, 0xff, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0xf8, 0x0f, 0x1d, 0x90, 0x15, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xf7, 0xff, 0x2f, 0x00, 0xe0, 0xff, 0x03, 0xfd, 0xbf, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe0, 0x6f, 0x1e, 0x00, 0xbc, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0xf8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xe3, 0xff, 0x1f, 0x00, 0xd0, 0xff, 0x01, 0xfc, 0x7f, 0x05, 0x10, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xff, 0x0f, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xd7, 0xff, 0x0b, 0x00, 0xd0, 0xbf, 0x00, 0xfc,
++	0x7f, 0x00, 0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0xe5, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x8b, 0xff, 0x01,
++	0x00, 0xd0, 0x3f, 0x00, 0xe8, 0xff, 0x00, 0x70, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xbe, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0x8f, 0x7f, 0x00, 0x00, 0xc0, 0x1f, 0x00, 0xc0, 0xff, 0x01, 0xa0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0xf8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xaf, 0x0b, 0x00, 0x00, 0x80, 0x0f, 0x00, 0xc0, 0xff, 0x02, 0x80, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe0, 0x01, 0x10, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0xf4, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f, 0x01, 0x00, 0x00, 0x40, 0x0f, 0x00, 0x80,
++	0xfd, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0xd0, 0x01, 0xfd, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xbf, 0x64, 0x00,
++	0x00, 0x00, 0x0f, 0x00, 0x80, 0xf4, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x02, 0xff, 0x7f, 0x00, 0x00, 0x00, 0x00, 0x00, 0xd0, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0x7f, 0x00, 0x00, 0x00, 0x06, 0x00, 0x80, 0xa0, 0x00, 0x40, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xab, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x80, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f, 0x00, 0x00, 0x00, 0x12, 0x00, 0x80, 0x00, 0x00, 0x80, 0x03, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0xff, 0xff,
++	0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x2f, 0x00, 0x00, 0x00, 0x20, 0x00, 0x80,
++	0x01, 0x00, 0xc0, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0xc0, 0xff, 0xff, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x1f, 0x00,
++	0x00, 0x00, 0x20, 0x00, 0x40, 0x02, 0x00, 0x42, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0xff, 0xff, 0x2f, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x46, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x40, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xff, 0xff, 0xff, 0x01, 0x00, 0x00, 0x00,
++	0x00, 0x10, 0x00, 0xe8, 0xff, 0xff, 0xff, 0xff, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x0a, 0xc0, 0x0b, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xd0, 0xff, 0xff,
++	0xff, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xd0, 0xff, 0xff, 0xff, 0xff, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x90,
++	0x0d, 0xe0, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0xe0, 0xff, 0xff, 0xff, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xd0, 0xff, 0xff, 0xff, 0xff, 0x02, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x80, 0x06, 0xfd, 0x47, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0xff, 0xff, 0xff, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe0, 0xff,
++	0xff, 0xff, 0xff, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x07, 0xfd, 0xf3, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0xff, 0xff, 0xff, 0x0b, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0xe0, 0xff, 0xff, 0xff, 0xbf, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0f, 0xfd, 0x36, 0x40, 0x01,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0xff, 0xff,
++	0xff, 0x7f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xd0, 0xff, 0xff, 0xff, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x2e, 0xf8, 0x36, 0x40, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0xf0, 0xff, 0xff, 0xff, 0xff, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xff, 0xff, 0xff, 0x2f, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x3d, 0xe0, 0x75, 0x00, 0x9b, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf4, 0xff, 0xff, 0xff, 0xff, 0x2f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0xff,
++	0xff, 0xff, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x38, 0x40, 0x54, 0x00, 0xf9, 0x1f, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0xd0,
++	0x7f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf4, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfe, 0xff, 0xff, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0xd0, 0x0a, 0x00, 0x00, 0xc0, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0xf0, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfe, 0xff, 0xff, 0x0b, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x7e, 0x00, 0x00, 0x80, 0xff, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe0, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfe,
++	0xff, 0xff, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x95, 0x03, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xd0, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0xfd, 0xff, 0xff, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0xff, 0xff,
++	0xff, 0xff, 0xbf, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfd, 0xff, 0xff, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x80, 0xff, 0xff, 0xff, 0xff, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfd, 0xff, 0xff, 0x0f, 0x20, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x1f, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x2f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfe,
++	0xff, 0xff, 0x1f, 0x34, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc4, 0x0f, 0x1c, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfd, 0xff, 0xff, 0xff, 0x2f, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0xfe, 0xff, 0xff, 0x0f, 0x3c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfe, 0x0f,
++	0x3d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0xff,
++	0xff, 0xff, 0x2f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0x07, 0x3e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x40, 0xff, 0x2f, 0x7d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0xe0, 0xff, 0xff, 0xff, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0x02, 0x3f, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xff, 0xff, 0xbf, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xd0, 0xff, 0xff, 0xff, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff,
++	0xff, 0xff, 0x01, 0x2f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe0, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xd0, 0xff, 0xff, 0xff, 0x0f, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0xfe, 0xff, 0xbf, 0x00, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfd, 0xff, 0xff,
++	0xff, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xd0, 0xff,
++	0xff, 0xff, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfd, 0xff, 0xbf, 0x40, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x40, 0xff, 0xff, 0xff, 0xff, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0xd0, 0xff, 0xff, 0xff, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfd, 0xff, 0xbf, 0x40, 0x0f, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0xff, 0xff, 0xff, 0xff, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe0, 0xff, 0xff, 0xbf, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfc,
++	0xff, 0xbf, 0x00, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0xff, 0xff, 0xff, 0xff, 0x1f, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe0, 0xff, 0xff, 0x2f, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0xf8, 0xff, 0x7f, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0xff, 0xff, 0xff,
++	0xff, 0x2f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe0, 0xff,
++	0xff, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0xff, 0x2f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0xc0, 0xff, 0xff, 0xff, 0xff, 0x2f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0xe0, 0xff, 0xff, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf4, 0xff, 0x0f, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xff, 0xff, 0xff, 0xff, 0x2f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe0, 0xff, 0xff, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0,
++	0xff, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xff, 0xff, 0xff, 0xff, 0x2f, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0xff, 0xff, 0x02, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0xe0, 0xff, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0xff, 0xff, 0xff,
++	0xff, 0x2f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0xff,
++	0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0xff, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0xff, 0x6f, 0xff, 0xff, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0xf4, 0xff, 0x7f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xbf, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfe, 0x02, 0xfd, 0xff, 0x0f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf4, 0xff, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x84, 0xff, 0x0b, 0x00, 0x00, 0x01,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0xff, 0x07, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40,
++	0xff, 0x07, 0x00, 0x00, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0xff,
++	0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0xfe, 0x01, 0x00, 0x00, 0x3d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0xf8, 0x2f, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00, 0x06,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfc, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x80, 0x00, 0x00, 0x80, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfd, 0x07,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0xfe, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xfe, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xbd, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xbc, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0xf0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x50, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x50, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x7e, 0x00, 0x00, 0x00, 0x00, 0x00,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x54, 0x55, 0xaa, 0xbf, 0x6a, 0x15, 0x95, 0xfa, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0xab, 0x55, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf4, 0x7f,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x54, 0xaa, 0xfa, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x2f, 0x00, 0x00, 0x00, 0x50, 0x55, 0x55, 0xa5, 0xea, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xaa, 0x56, 0x41, 0x95, 0xea, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xbf, 0x55, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++};
+diff --git a/core/satellite/orbit.c b/core/satellite/orbit.c
+index bd583ae3cbc4972ad670e41d0f8ccef4e2d9ad30..04db54654d69921bb27f7a3412b81780f4a8870c 100644
+--- a/core/satellite/orbit.c
++++ b/core/satellite/orbit.c
+@@ -657,6 +657,8 @@ static uint32_t greenwich_sidereal_phase(int64_t utc_s)
+ 	return phase;
+ }
+ 
++uint32_t satellite_orbit_sidereal(int64_t utc_s) { return greenwich_sidereal_phase(utc_s); }
++
+ bool satellite_orbit_observe(satellite_orbit_t *orbit, int64_t utc_s, int32_t latitude_e7,
+ 			    int32_t longitude_e7, int32_t altitude_m,
+ 			    satellite_observation_t *observation)
+diff --git a/core/satellite/orbit.h b/core/satellite/orbit.h
+index 8e53d8b9a9876afb1d1d47e94f23c35a9191d58e..d66a97c1e6ac0a74c536e0749394b27971e33ba5 100644
+--- a/core/satellite/orbit.h
++++ b/core/satellite/orbit.h
+@@ -42,6 +42,8 @@ bool satellite_tle_epoch(const char line1[SATELLITE_TLE_LINE_LENGTH + 1u], int64
+ 			 uint16_t *fraction_q16);
+ bool satellite_orbit_is_fresh(const satellite_orbit_t *orbit, int64_t utc_s);
+ bool satellite_orbit_at(satellite_orbit_t *orbit, int64_t utc_s, satellite_orbit_state_t *state);
++// How far Greenwich has turned from the axes satellite_orbit_at uses: 2^32 to the turn
++uint32_t satellite_orbit_sidereal(int64_t utc_s);
+ bool satellite_orbit_observe(satellite_orbit_t *orbit, int64_t utc_s, int32_t latitude_e7, int32_t longitude_e7,
+ 			    int32_t altitude_m, satellite_observation_t *observation);
+ 
+diff --git a/core/satellite/ui.c b/core/satellite/ui.c
+index 046df7a3aae1484be0ca640f1300869d55267619..3479f3add9bf7e2ea88c538829cde289b4fc518b 100644
+--- a/core/satellite/ui.c
++++ b/core/satellite/ui.c
+@@ -84,6 +84,18 @@ bool ui_svc_satellite_tle_age(uint32_t epoch, uint16_t *age_days)
+ #endif
+ }
+ 
++bool ui_svc_satellite_utc(int64_t *utc_s)
++{
++#if CONFIG_POSITION
++	uint32_t date_ddmmyy, utc_hms;
++	return position_utc_fields(&date_ddmmyy, &utc_hms, hal_millis()) &&
++		satellite_utc_from_fields(date_ddmmyy, utc_hms, utc_s);
++#else
++	(void)utc_s;
++	return false;
++#endif
++}
++
+ uint8_t ui_svc_satellite_selected(void)
+ {
+ 	settings_t settings;
+diff --git a/core/settings/settings.c b/core/settings/settings.c
+index a60d0a4acdbdd2125ba272b6aaa7cdc3576a9c72..63bca147abe2b5b83722344815119378620b4525 100644
+--- a/core/settings/settings.c
++++ b/core/settings/settings.c
+@@ -13,6 +13,7 @@
+ // when its sector is full, the next sector of the ring is erased and used (it only holds older records).
+ #include <stddef.h>
+ #include <string.h>
++#include "radio/smartscan.h"
+ #include "settings/settings.h"
+ #include "storage/storage.h"
+ 
+@@ -36,6 +37,13 @@ static settings_t saved;		// what the newest record holds (or the defaults)
+ static settings_t before;		// live at settings_begin
+ static bool have_flash;
+ static bool dirty;
++// Absent in builds without Smart scan
++// (a pragma, as the host tests build without attributes)
++#pragma weak smart_table
++#pragma weak smart_check
++smart_entry_t smart_table[SMART_MAX];	// an empty one where smartscan.c is not built in
++void smart_check(void) { }
++static bool smart_dirty, smart_kept;	// kept: a record of it is in the log, so an empty table is news too
+ static uint32_t changed_ms;
+ static settings_stats_t stats;
+ static bool inited;			// live holds the defaults or a loaded record
+@@ -142,6 +150,33 @@ static uint8_t slot_buf2[SLOT_SIZE];
+ static uint16_t rec_page(const uint8_t *r) { return (uint16_t)((r[8] | (r[9] << 8)) >> SETTINGS_PAGE_SHIFT); }
+ static uint16_t rec_layout(const uint8_t *r) { return (uint16_t)((r[8] | (r[9] << 8)) & 0x0FFFu); }
+ 
++static void smart_load(uint8_t *r)
++{
++	bool found = false;
++	uint32_t newest = 0;
++	uint16_t at_sec = 0, at_slot = 0;
++	smart_dirty = smart_kept = false;
++	for (uint16_t sec = 0; sec < sectors; sec++)
++		for (uint16_t sl = 0; sl < SLOTS; sl++) {
++			if (read_slot(sec, sl, r) != SLOT_VALID || rec_page(r) != SETTINGS_SMART_PAGE)
++				continue;
++			uint32_t q = get32(&r[4]);
++			if (!found || (int32_t)(q - newest) > 0) {
++				found = true;
++				newest = q;
++				at_sec = sec;
++				at_slot = sl;
++			}
++		}
++	if (!found || read_slot(at_sec, at_slot, r) != SLOT_VALID ||
++	    (r[10] | (r[11] << 8)) != (int)(sizeof(smart_entry_t) * SMART_MAX))
++		return;
++	memcpy(smart_table, &r[HDR], sizeof(smart_entry_t) * SMART_MAX);
++	smart_check();
++	smart_kept = true;
++	valid_mask |= 1u << at_sec;
++}
++
+ settings_load_t settings_init(void)
+ {
+ 	const hal_flash_map_t *m = storage_map();
+@@ -259,6 +294,7 @@ settings_load_t settings_init(void)
+ 		stats.load = whole ? SETTINGS_LOADED : SETTINGS_UPGRADED;
+ 		power_levels_check(&live);
+ 	}
++	smart_load(r);
+ 	storage_unlock();
+ 	saved = live;
+ #if CONFIG_RX_EXT && CONFIG_RX_EXT_ON
+@@ -399,12 +435,19 @@ static bool save(const settings_t *s)
+ 
+ 	storage_lock();
+ 	save_mask = 0;
++	bool smart = smart_kept || smart_table[0].hz != 0;
++	smart_dirty = false;
++	if (smart)
++		ok = put_record(SETTINGS_SMART_PAGE, (const uint8_t *)smart_table, sizeof(smart_entry_t) * SMART_MAX);
+ 	for (unsigned k = SETTINGS_PAGES; ok && k-- > 0;) {
+ 		ok = put_record((uint16_t)k, (const uint8_t *)s + k * SETTINGS_PAGE_BYTES, page_len(k));
+ 	}
+ 	if (ok) {
+ 		valid_mask = save_mask;
+ 		stats.seq = next_seq - 1u;
++		smart_kept = smart;
++	} else {
++		smart_dirty = smart;
+ 	}
+ 	save_mask = 0;
+ 	storage_unlock();
+@@ -422,7 +465,7 @@ static bool save_now(void)
+ 
+ 	storage_quick_lock();
+ 	copy = live;
+-	bool need = dirty;
++	bool need = dirty || smart_dirty;
+ 	storage_quick_unlock();
+ 	if (!need) {
+ 		return true;
+@@ -468,12 +511,21 @@ static void attach(uint32_t now_ms)
+ 	storage_quick_unlock();
+ }
+ 
++void settings_smart_changed(uint32_t now_ms)
++{
++	storage_quick_lock();
++	smart_dirty = true;
++	if (!dirty)
++		changed_ms = now_ms;
++	storage_quick_unlock();
++}
++
+ void settings_poll(uint32_t now_ms)
+ {
+ 	if (storage_claim_pending() && storage_claim()) {
+ 		attach(now_ms);
+ 	}
+-	if (dirty && have_flash && (now_ms - changed_ms) >= SETTINGS_SAVE_DELAY_MS) {
++	if ((dirty || smart_dirty) && have_flash && (now_ms - changed_ms) >= SETTINGS_SAVE_DELAY_MS) {
+ 		save_now();
+ 	}
+ }
+diff --git a/core/settings/settings.h b/core/settings/settings.h
+index 65ba1b5938c55f1de998dadd93238b8d5acf018a..f755645a80a01600fafb312673ef8300786c3d62 100644
+--- a/core/settings/settings.h
++++ b/core/settings/settings.h
+@@ -553,6 +553,10 @@ bool settings_mic_agc_enabled(void);
+ settings_t *settings_begin(void);
+ void settings_end(uint32_t now_ms);
+ 
++// Smart scan's table (radio/smartscan.h), saved with the settings as a page of its own that older firmware skips
++#define SETTINGS_SMART_PAGE	15u
++void settings_smart_changed(uint32_t now_ms);
++
+ // Save once the changes have rested SETTINGS_SAVE_DELAY_MS (call it every 100 ms or so)
+ void settings_poll(uint32_t now_ms);
+ // Save now if anything changed; true when nothing is left unsaved
+diff --git a/core/ui/explorer_ui.inc b/core/ui/explorer_ui.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..19bfe2ab486742c41c6c2d4de967f9c688247dd6
+--- /dev/null
++++ b/core/ui/explorer_ui.inc
+@@ -0,0 +1,1711 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++/* Copyright (c) 2026 Tyrell */
++/* Explorer tools: Band waterfall, Night watch, Spirit box, Signal hunter and Smart scan. Those are receive only: the radio's monitor session blocks every
 + * transmitter while one runs and puts the user's channel back afterwards. Included by ui_menus.c.
 + * UI task only. */
++
++#include "radio/smartscan.h"
 +
 +typedef struct {
 +	const char *name;
@@ -1465,12 +2420,12 @@ index 0000000000000000000000000000000000000000..97d7c031a8afeaa980a119d6d81724d5
 +static uint8_t ex_band;			// both sweeping tools open on the band used last
 +static const ex_band_t *ex_on = ex_bands;	// what was asked of the radio last
 +static uint32_t ex_seq;			// measurements taken from the radio's ring
-+static enum { EX_NONE, EX_WATERFALL, EX_NIGHT, EX_SPIRIT, EX_HUNT } ex_open;
++static enum { EX_NONE, EX_WATERFALL, EX_NIGHT, EX_SPIRIT, EX_HUNT, EX_SMART, EX_GLOBE } ex_open;
 +
 +/* The columns: the newest level of each in dBm, its slowly falling peak, and which of its frequencies was strongest;
 + * two lines for drawing (the UI task's stack has no room for them); then the finished sweeps. All of it in the Audio waterfall's history, as only one of the screens is open at a time */
 +#define AUDIO_HIST_ROWS 128u
-+static uint8_t audio_hist[AUDIO_HIST_ROWS][48], audio_next, audio_count;
++static _Alignas(8) uint8_t audio_hist[AUDIO_HIST_ROWS][48], audio_next, audio_count;
 +#define SW_COLS 208u
 +#define SW_ROWS 128u
 +#define SW_NONE (-128)			// not measured yet
@@ -1555,13 +2510,14 @@ index 0000000000000000000000000000000000000000..97d7c031a8afeaa980a119d6d81724d5
 +		return false;
 +	}
 +	if ((monitor_active() && !ex_running()) ||
-+	    !radio_req_monitor_band(b->lo, b->hi, b->step, EX_THRESHOLD, 0, 0)) {
++	    !radio_req_monitor_band(b->lo, b->hi, b->step, EX_THRESHOLD, 0,
++		ex_open == EX_SMART ? RADIO_SWEEP_SMART : 0)) {
 +		ui_toast("Radio busy: try again");
 +		return false;
 +	}
 +	ex_band = band;
 +	ex_on = b;
-+	if (ex_open == EX_WATERFALL)
++	if (ex_open == EX_WATERFALL || ex_open == EX_SMART)
 +		sw_reset();
 +	return true;
 +}
@@ -2897,6 +3853,218 @@ index 0000000000000000000000000000000000000000..97d7c031a8afeaa980a119d6d81724d5
 +	.count = pictures_count, .item = pictures_item, .select = pictures_select,
 +};
 +
++/* ---- Smart scan ---- */
++static bool ss_stay, ss_forget_armed, ss_new;	// new: learned something not saved yet
++static uint8_t ss_top;
++static uint32_t ss_sum, ss_saved_ms;
++
++static void ss_enter(void)
++{
++	ex_open = EX_SMART;
++	ss_stay = ss_forget_armed = ss_new = false;
++	ss_top = 0;
++	ss_saved_ms = ui_st.now_ms;
++	sw_reset();
++	(void)ex_sweep(ex_band);
++}
++
++static void ss_save(void)
++{
++	if (ss_new)
++		settings_smart_changed(ui_st.now_ms);
++	ss_new = false;
++	ss_saved_ms = ui_st.now_ms;
++}
++
++static void ss_leave(void)
++{
++	ex_leave();
++	ss_save();
++}
++
++// The learned frequencies come between the others, so the line is smoothed instead of drawn sweep by sweep
++static void ss_put(const radio_sweep_t *r)
++{
++	unsigned col = r->at / ex_on->group;
++	if (col >= sw_cols)
++		return;
++	int was = sw_live[col], now = r->dbm;
++	sw_live[col] = (int8_t)(was == SW_NONE || now >= was ? now : was - (was - now + 2) / 3);
++	was = sw_hold[col] - 1;
++	sw_hold[col] = (int8_t)(was > now ? was : now);
++	sw_at = r->at;
++	if (++sw_next % 64u == 0) {
++		int noise = sw_noise() * 16;
++		sw_floor = (int16_t)(sw_floor ? sw_floor + (noise - sw_floor) / 4 : noise);
++	}
++}
++
++static void ss_tick(uint32_t now_ms)
++{
++	if (ex_open != EX_SMART)
++		return;
++	uint32_t sum = 0;
++	for (unsigned i = 0; i < SMART_MAX; ++i)
++		sum += smart_table[i].hz + smart_table[i].count * 7u + smart_table[i].flags;
++	if (sum != ss_sum) {
++		ss_sum = sum;
++		ss_new = true;
++		ui_dirty();
++	}
++	if (now_ms - ss_saved_ms > 600000u)
++		ss_save();
++}
++
++static bool ss_key(const input_event_t *ev)
++{
++	const radio_monitor_view_t *m = &ui_view()->monitor_scan;
++	if (ev->gesture != GESTURE_PRESS)
++		return false;
++	bool armed = ss_forget_armed, on = ex_running() && m->manual_audio;
++	ss_forget_armed = false;
++	if (ev->action >= ACT_DIGIT_1 && ev->action <= ACT_DIGIT_9) {
++		ss_top = 0;
++		ss_stay = false;
++		(void)ex_sweep((uint8_t)(ev->action - ACT_DIGIT_1));
++	} else if (ev->action == ACT_DIGIT_0) {
++		if (on) {
++			radio_req_monitor_scan(RADIO_MONITOR_IGNORE);
++			ss_stay = false;
++			ui_toast("Never stops there again");
++		} else if (armed && ex_running()) {
++			radio_req_monitor_scan(RADIO_MONITOR_FORGET);
++			ui_toast("Forgot everything");
++		} else if (smart_table[0].hz) {
++			ss_forget_armed = true;
++			ui_toast("0 again forgets all");
++		}
++	} else if (ev->action == ACT_NAV_UP || ev->action == ACT_NAV_DOWN) {
++		if (on) {
++			radio_req_monitor_scan(RADIO_MONITOR_RESUME);
++			ss_stay = false;
++		} else if (ev->action == ACT_NAV_DOWN) {
++			++ss_top;		// the drawing keeps it within the list
++		} else if (ss_top) {
++			--ss_top;
++		}
++	} else if (ev->action == ACT_SELECT) {
++		if (!ex_running())
++			(void)ex_sweep(ex_band);
++		else if (on && !ss_stay)
++			radio_req_monitor_listen(RADIO_SWEEP_HERE);
++		else
++			radio_req_monitor_scan(on || m->state == MC_PAUSED ? RADIO_MONITOR_RESUME : RADIO_MONITOR_PAUSE);
++		ss_stay = on && !ss_stay;
++	} else {
++		return false;
++	}
++	ui_dirty();
++	return true;
++}
++
++// What was learned on this band, the busiest first
++__attribute__((noinline)) static void ss_list(int y, int bottom, int w)
++{
++	const font_t *f = ui_layout.small, *tiny = ui_layout.tiny;
++	uint8_t order[SMART_MAX], n = 0;
++	char t[20];
++	sbuf_t b;
++	for (uint8_t i = 0; i < SMART_MAX; ++i) {
++		const smart_entry_t *e = &smart_table[i];
++		if (!e->hz || e->hz < ex_on->lo || e->hz > ex_on->hi)
++			continue;
++		uint8_t at = n++;
++		unsigned mine = e->flags & SMART_IGNORE ? 0 : smart_weight(e) * 65536u + e->count;
++		for (; at; --at) {
++			const smart_entry_t *o = &smart_table[order[at - 1u]];
++			if ((o->flags & SMART_IGNORE ? 0 : smart_weight(o) * 65536u + o->count) >= mine)
++				break;
++			order[at] = order[at - 1u];
++		}
++		order[at] = i;
++	}
++	int pitch = f->h + tiny->h + 3;
++	unsigned fit = (unsigned)(bottom - y) / (unsigned)pitch;
++	if (ss_top + fit > n)
++		ss_top = (uint8_t)(n > fit ? n - fit : 0);
++	if (!n) {
++		gfx_text(f, 2, y + 4, "Learning this band", ui_col.dim);
++		gfx_text(tiny, 2, y + 6 + f->h, "What it hears shows here", ui_col.dim);
++	}
++	for (unsigned i = ss_top; i < n && y + pitch <= bottom; ++i, y += pitch) {
++		const smart_entry_t *e = &smart_table[order[i]];
++		bool skip = e->flags & SMART_IGNORE;
++		uint32_t ms;
++		ex_text_freq(2, y, f, e->hz, skip ? ui_col.dim : ui_col.fg);
++		sb_init(&b, t, sizeof t);
++		sb_u32(&b, e->count, 1);
++		sb_chr(&b, 'x');
++		ex_text_right(y, f, skip ? "ignored" : t, skip ? ui_col.dim : ui_col.fg);
++		// How busy lately, from blue to red as on the waterfall
++		int bar = skip ? 0 : (w / 2 - 6) * (e->heat + 12) / 267, top = y + f->h + tiny->h / 2 - 2;
++		for (int x = 0; x < w / 2 - 6; ++x)
++			for (int k = 0; k < 4; ++k)
++				gfx_pixel(3 + x, top + k, ex_heat[x < bar ? 2u + ex_shade(x, top + k, (unsigned)(x * 510 / w), EX_HEAT - 2u) : 1u]);
++		sb_init(&b, t, sizeof t);
++		if (smart_last(order[i], &ms))
++			nw_time(&b, ms);
++		else
++			sb_str(&b, "earlier");
++		ex_text_right(y + f->h, tiny, t, ui_col.dim);
++	}
++}
++
++static void ss_draw(void)
++{
++	const radio_monitor_view_t *m = &ui_view()->monitor_scan;
++	const font_t *f = ui_layout.small, *big = ui_layout.large;
++	int w = gfx_width();
++	bool run = ex_running(), on = run && m->manual_audio;
++	gfx_clear(ui_col.bg);
++	gfx_reserve_colors(ex_heat, EX_HEAT + 1u);
++	gfx_reserve_colors(&(const color_t){ EX_LINE }, 1);
++	int y = ui_draw_top(ui_view(), &ui_st, "Smart scan", NULL) + 2;
++	gfx_text(f, 2, y, ex_bands[ex_band].name, ui_col.dim);
++	ex_text_right(y, f, !run ? "Stopped" : on ? ss_stay ? "Staying" : "Signal" : m->state == MC_PAUSED ? "Paused" : "Scanning",
++		on ? ui_col.fg : ui_col.dim);
++	y += f->h + 1;
++	uint32_t hz = run ? m->sweep_hz : ex_on->lo;
++	ex_text_freq(2, y, big, hz, on ? ui_col.fg : ui_col.dim);
++	if (on)
++		ex_text_dbm(y + big->h - f->h, f, m->rssi_dbm, ui_col.fg);
++	y += big->h + 2;
++	int bottom = ui_layout.hint_y - 2, trace = (bottom - y) * 30 / 100;
++	if (trace >= 20) {
++		gfx_fill(0, y, w, trace, ex_heat[0]);
++		bw_trace(y, trace, w, sw_floor_dbm());
++		int khz = (int)((ex_on->hi - ex_on->lo) / 1000u);
++		for (unsigned i = 0; i < SMART_MAX; ++i) {	// a tick under each learned one
++			const smart_entry_t *e = &smart_table[i];
++			if (e->hz >= ex_on->lo && e->hz <= ex_on->hi && !(e->flags & SMART_IGNORE))
++				gfx_fill((int)((e->hz - ex_on->lo) / 1000u) * (w - 1) / khz - 1, y + trace, 3, 3, ex_heat[5]);
++		}
++		int x = (int)((hz - ex_on->lo) / 1000u) * (w - 1) / khz;
++		if (on)
++			for (int k = y + 1; k < y + trace; k += 3)
++				gfx_pixel(x, k, EX_LINE);
++		else
++			gfx_fill(x - 2, y + trace - 1, 5, 2, EX_LINE);
++		y += trace + 5;
++	}
++	ss_list(y, bottom, w);
++	ui_draw_bottom(&ui_st, !run ? "OK start  1-9 band" : on ? ss_stay ? "OK go on  0 ignore" : "OK stay ^v next 0 ignore" :
++		m->state == MC_PAUSED ? "OK go on  1-9 band" : "OK pause  1-9 band");
++	ui_draw_banner(&ui_st);
++}
++
++static const ui_scr_def_t smart_scan_screen = {
++	.name = "smart-scan", .flags = SF_FIELD, .draw = ss_draw, .key = ss_key, .enter = ss_enter, .leave = ss_leave,
++};
++
++#if CONFIG_SATELLITE_TLE
++#include "globe_ui.inc"
++#endif
++
 +// Every UI tick, so nothing is missed with the display asleep or another screen on top
 +__attribute__((noinline)) void ui_explorer_tick(const radio_view_t *v, uint32_t now_ms)
 +{
@@ -2904,6 +4072,10 @@ index 0000000000000000000000000000000000000000..97d7c031a8afeaa980a119d6d81724d5
 +	nw_tick(m, now_ms);
 +	dy_tick(now_ms);
 +	sp_tick(now_ms);
++	ss_tick(now_ms);
++#if CONFIG_SATELLITE_TLE
++	gl_tick(now_ms);
++#endif
 +	if (ex_open == EX_NONE && ui_frame()->scr == SCR_BAND_WATERFALL && !monitor_active())
 +		bw_enter();		// back from the hunter
 +	if (ex_open == EX_NONE || !m->band || m->spectrum_first != ex_on->lo || m->spectrum_step != ex_on->step ||
@@ -2921,10 +4093,504 @@ index 0000000000000000000000000000000000000000..97d7c031a8afeaa980a119d6d81724d5
 +			sh_put(r, now_ms);
 +		else if (ex_open == EX_SPIRIT)
 +			sp_put(r);
++		else if (ex_open == EX_SMART)
++			ss_put(r);
 +		else if (r->open)
 +			nw_hit(ex_on->lo + r->at * ex_on->step, r->dbm, now_ms);
 +	}
 +}
+diff --git a/core/ui/globe_ui.inc b/core/ui/globe_ui.inc
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef1fbd418436a38f6fc2f0e3d49efbfe305a20d6
+--- /dev/null
++++ b/core/ui/globe_ui.inc
+@@ -0,0 +1,486 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++/* Copyright (c) 2026 Tyrell */
++/* Live globe: the Earth as the sun lights it now, and the satellites whose orbits are loaded where they are now.
++ * Included by explorer_ui.inc; its data lives in the waterfalls' memory, as only one of the tools is open at a time.
++ * Receives nothing itself: 0 hands the chosen satellite to the Satellite screen. UI task only. */
++#include "satellite/orbit.h"
++#include "satellite/globe.h"
++#include "ui/ui.h"
++
++#define GL_MAX SATELLITE_STORE_MAX_RECORDS
++#define GL_TRAIL 24			// where each one was, every
++#define GL_EVERY_S 90			// this many seconds
++#define GL_FRAME_MS 160u
++#define GL_FAST 60u
++#define GL_FAR 5500			// farther ones are drawn this far out, so they stay on the screen
++
++typedef struct {
++	satellite_orbit_t orbit[GL_MAX];
++	satellite_record_t record;
++	satellite_orbit_state_t state;
++	int16_t at[GL_MAX][3];		// in space, not turning with the Earth
++	int16_t trail[GL_TRAIL][GL_MAX][3];
++	char name[GL_MAX][SATELLITE_RECORD_BRIEF_NAME_MAX + 1u];
++} gl_t;
++_Static_assert(sizeof(gl_t) <= sizeof audio_hist, "borrowed");
++#define gl ((gl_t *)(void *)audio_hist)
++
++static uint8_t gl_count, gl_loaded, gl_pick;
++static bool gl_timed, gl_fast, gl_follow, gl_here, gl_shown;	// shown: the chosen one's place is known
++static uint32_t gl_set, gl_frame_ms, gl_utc_ms, gl_height, gl_speed;
++static int64_t gl_utc, gl_ahead_ms, gl_now;
++static int32_t gl_slot, gl_first;	// the trails' newest and oldest moment, in GL_EVERY_S
++static uint32_t gl_seek;		// how far ahead its next pass has been looked for, in s
++static uint32_t gl_pass;		// 0 still looking, 1 none within a day, else the time in s since 1970
++static unsigned gl_lon, gl_gst;
++static int gl_lat;
++static int16_t gl_home[3];
++
++enum { GL_NIGHT, GL_SEA, GL_BRIGHT_SEA, GL_DARK_LAND, GL_LAND, GL_BRIGHT_LAND, GL_ICE, GL_TAIL, GL_SAT, GL_GREEN, GL_WHITE, GL_COLORS };
++static const color_t gl_color[GL_COLORS] = { RGB565(0, 8, 40), RGB565(0, 44, 120), RGB565(24, 112, 208), RGB565(16, 40, 32),
++	RGB565(32, 104, 40), RGB565(144, 184, 80), RGB565(112, 136, 160), RGB565(136, 88, 0), RGB565(255, 200, 40), RGB565(96, 255, 120),
++	RGB565(255, 255, 255) };
++
++static void gl_restart(void)
++{
++	gl_slot = gl_first = -1;
++	gl_seek = gl_pass = 0;
++}
++
++static void gl_enter(void)
++{
++	memset(audio_hist, 0, sizeof audio_hist);
++	ex_open = EX_GLOBE;
++	gl_count = ui_svc_satellite_count();
++	if (gl_count > GL_MAX)
++		gl_count = GL_MAX;
++	gl_set = ui_svc_satellite_generation();
++	gl_loaded = 0;
++	if (gl_pick >= gl_count)
++		gl_pick = 0;
++	gl_timed = gl_fast = gl_follow = gl_shown = false;
++	gl_ahead_ms = 0;
++	gl_lat = 3600;				// 20 degrees north
++	gl_lon = 2700;				// 15 degrees east
++	gl_restart();
++}
++
++static bool gl_position(unsigned i, int64_t utc, int16_t out[3])
++{
++	if (i >= gl_loaded || !satellite_orbit_at(&gl->orbit[i], utc, &gl->state))
++		return false;
++	globe_place(out, gl->state.position_m);
++	return true;
++}
++
++// The next time the chosen satellite rises here, a few steps in every frame
++__attribute__((noinline)) static void gl_look_ahead(void)
++{
++	int16_t p[3], up[3];
++	for (unsigned n = 0; n < 24u && !gl_pass; ++n) {
++		int64_t t = gl_now + gl_seek;
++		if (gl_seek > 86400u || !gl_position(gl_pick, t, p)) {
++			gl_pass = 1;
++			return;
++		}
++		globe_turn(up, gl_home, satellite_orbit_sidereal(t) >> 16);
++		if (globe_sees(up, p))
++			gl_pass = (uint32_t)t;
++		else
++			gl_seek += 60u;
++	}
++}
++
++__attribute__((noinline)) static void gl_move(void)
++{
++	for (unsigned i = 0; i < gl_loaded; ++i)
++		if (i != gl_pick && !gl_position(i, gl_now, gl->at[i]))
++			memset(gl->at[i], 0, sizeof gl->at[i]);
++	gl_shown = gl_position(gl_pick, gl_now, gl->at[gl_pick]);
++	if (gl_shown) {				// its state is still there: height in km, speed in km/h
++		uint32_t far = 0, fast = 0;
++		for (unsigned k = 0; k < 3u; ++k) {
++			int32_t km = gl->state.position_m[k] / 2000, v = gl->state.velocity_cm_s[k] / 100;
++			far += (uint32_t)(km * km);
++			fast += (uint32_t)(v * v);
++		}
++		far = globe_root(far) * 2u;
++		gl_height = far > 6371u ? far - 6371u : 0;
++		gl_speed = globe_root(fast) * 36u / 10u;
++		int16_t up[3];
++		globe_turn(up, gl_home, gl_gst);
++		gl_here = globe_sees(up, gl->at[gl_pick]);
++	} else {
++		gl_here = false;
++		memset(gl->at[gl_pick], 0, sizeof gl->at[0]);
++	}
++}
++
++static void gl_find_home(void)
++{
++	ui_position_t p;
++	int lat = 9371;				// Greenwich while the radio does not know where it is
++	unsigned lon = 0;
++	if (ui_svc_position(&p) && p.fix) {
++		lat = (int)((int64_t)p.lat_e7 * 8192 / 450000000);
++		lon = (unsigned)((int64_t)p.lon_e7 * 8192 / 450000000);
++	}
++	globe_up(gl_home, lat, lon);
++}
++
++static void gl_load_one(void)
++{
++	satellite_record_t *r = &gl->record;
++	unsigned i = gl_loaded;
++	if (ui_svc_satellite_get((uint8_t)i, r)) {
++		(void)satellite_orbit_init(&gl->orbit[i], r);
++		r->name[SATELLITE_NAME_MAX] = 0;
++		str_copy(gl->name[i], sizeof gl->name[i], r->name);
++	}
++	if (++gl_loaded == gl_count)
++		gl_restart();
++}
++
++static void gl_tick(uint32_t now_ms)
++{
++	uint32_t gone = now_ms - gl_frame_ms;
++	if (ex_open != EX_GLOBE || gone < GL_FRAME_MS)
++		return;
++	gl_frame_ms = now_ms;
++	if (gone > 1000u)
++		gone = GL_FRAME_MS;
++	if (ui_frame()->scr != SCR_LIVE_GLOBE || !ui_backlight())
++		return;				// the Satellite screen is on top, or the light is off: nobody sees it
++	if (gl_set != ui_svc_satellite_generation())
++		gl_enter();
++	int64_t utc;
++	if (ui_svc_satellite_utc(&utc)) {
++		int64_t kept = gl_utc + (now_ms - gl_utc_ms) / 1000u;
++		if (!gl_timed || utc > kept + 2 || utc < kept - 2) {
++			gl_utc = utc;
++			gl_utc_ms = now_ms;
++			gl_timed = true;
++			gl_restart();
++		}
++	}
++	if (gl_fast)
++		gl_ahead_ms += gone * (GL_FAST - 1u);
++	gl_now = gl_utc + (now_ms - gl_utc_ms + gl_ahead_ms) / 1000;
++	gl_gst = gl_timed ? satellite_orbit_sidereal(gl_now) >> 16 : 0;
++	gl_find_home();
++	if (gl_loaded < gl_count) {
++		gl_load_one();
++	} else if (gl_timed && gl_count) {
++		gl_move();
++		int32_t slot = (int32_t)(gl_now / GL_EVERY_S);
++		if (gl_slot < 0 || slot - gl_slot >= GL_TRAIL || slot < gl_slot) {
++			gl_slot = slot - GL_TRAIL;
++			gl_first = gl_slot + 1;
++		}
++		for (unsigned n = 0; n < 2u && gl_slot < slot; ++n) {
++			++gl_slot;
++			for (unsigned i = 0; i < gl_loaded; ++i)
++				if (!gl_position(i, (int64_t)gl_slot * GL_EVERY_S, gl->trail[gl_slot % GL_TRAIL][i]))
++					memset(gl->trail[gl_slot % GL_TRAIL][i], 0, 6);
++		}
++		if (gl_here || (gl_pass > 1u && gl_now > (int64_t)gl_pass + 60))
++			gl_seek = gl_pass = 0;
++		else if (!gl_pass)
++			gl_look_ahead();
++	}
++	if (gl_follow && gl_shown) {		// glide until it is in the middle
++		const int16_t *p = gl->at[gl_pick];
++		unsigned lon = globe_atan2(p[1], p[0]) - gl_gst;
++		int flat = (int)globe_root((uint32_t)(p[0] * p[0] + p[1] * p[1]));
++		int lat = (int16_t)globe_atan2(p[2], flat) * 3 / 4;
++		gl_lon += (unsigned)((int16_t)(lon - gl_lon) / 4);
++		gl_lat += (lat - gl_lat) / 4;
++	} else {
++		gl_lon -= gone * 65536u / 48000u;	// once round in 48 s
++		gl_lat += (3600 - gl_lat) / 8;
++	}
++	ui_dirty();
++}
++
++static bool gl_key(const input_event_t *ev)
++{
++	if (ev->gesture != GESTURE_PRESS)
++		return false;
++	if (ev->action == ACT_NAV_UP || ev->action == ACT_NAV_DOWN) {
++		if (gl_count)
++			gl_pick = (uint8_t)((gl_pick + (ev->action == ACT_NAV_DOWN ? 1u : gl_count - 1u)) % gl_count);
++		gl_seek = gl_pass = 0;
++		gl_shown = false;
++	} else if (ev->action == ACT_SELECT) {
++		gl_follow = !gl_follow;
++	} else if (ev->action == ACT_DIGIT_1) {
++		gl_fast = !gl_fast;
++		if (!gl_fast) {
++			gl_ahead_ms = 0;	// back to now
++			gl_restart();
++		}
++	} else if (ev->action == ACT_DIGIT_0) {
++		if (!gl_count)
++			return true;
++#if CONFIG_DUAL_WATCH
++		if (ui_st.dual.on) {
++			ui_toast(TR(SATELLITE_EXIT_DUAL, "Stop dual watch first"));
++			return true;
++		}
++#endif
++		if (!ui_svc_satellite_track(true, gl_pick))
++			ui_toast(TR(SATELLITE_UNAVAILABLE_4, "Satellite unavailable"));
++		else
++			ui_push(SCR_SATELLITE, gl_pick);
++	} else {
++		return false;
++	}
++	ui_dirty();
++	return true;
++}
++
++// The front view of a position: false when the Earth is in the way
++static bool gl_spot(const globe_view_t *v, const int16_t p[3], int radius, int *x, int *y)
++{
++	int d[3], q[3] = { p[0], p[1], p[2] };
++	int far = (int)globe_root((uint32_t)(q[0] * q[0]) + (uint32_t)(q[1] * q[1]) + (uint32_t)(q[2] * q[2]));
++	if (!far)
++		return false;
++	for (unsigned i = 0; i < 3u; ++i) {
++		if (far > GL_FAR)
++			q[i] = q[i] * GL_FAR / far;
++	}
++	for (unsigned i = 0; i < 3u; ++i)
++		d[i] = (v->m[i][0] * q[0] + v->m[i][1] * q[1] + v->m[i][2] * q[2]) / GLOBE_ONE;
++	*x = (d[0] * radius + (d[0] < 0 ? -2048 : 2048)) / GLOBE_R;
++	*y = -(d[1] * radius + (d[1] < 0 ? -2048 : 2048)) / GLOBE_R;
++	return d[2] > 0 || d[0] * d[0] + d[1] * d[1] > GLOBE_R * GLOBE_R;
++}
++
++static void gl_line(int x0, int y0, int x1, int y1, color_t c, bool dotted)
++{
++	int dx = x1 > x0 ? x1 - x0 : x0 - x1, dy = y1 > y0 ? y1 - y0 : y0 - y1, n = dx > dy ? dx : dy;
++	if (n > 200)
++		return;
++	for (int i = 0; i <= n; ++i) {
++		int x = n ? x0 + ((x1 - x0) * i * 2 + (x1 > x0 ? n : -n)) / (2 * n) : x0;
++		int y = n ? y0 + ((y1 - y0) * i * 2 + (y1 > y0 ? n : -n)) / (2 * n) : y0;
++		if (!dotted || ((x + y) & 1))
++			gfx_pixel(x, y, c);
++	}
++}
++
++// One point of the ground: is it land, and how much light falls on it
++static void gl_ground(const globe_view_t *v, const int16_t sun[3], const int n[3], unsigned *land, unsigned *light, bool *ice)
++{
++	int e[3];
++	for (unsigned k = 0; k < 3u; ++k)
++		e[k] = (n[0] * v->m[0][k] + n[1] * v->m[1][k] + n[2] * v->m[2][k]) >> 14;
++	*land = globe_land(e);
++	*ice = e[2] > 15300 || e[2] < -14200;	// beyond 69 north and 60 south
++	int s = (e[0] * sun[0] + e[1] * sun[1] + e[2] * sun[2]) >> 14;
++	s = (s + 1500) * 255 / 11000;		// dusk is wide enough to see
++	s = s < 0 ? 0 : s > 255 ? 255 : s;
++	*light = (unsigned)(s * (6000 + n[2] * 5 / 8)) >> 14;
++}
++
++__attribute__((noinline)) static void gl_earth(int cx, int cy, int radius, const globe_view_t *v)
++{
++	int16_t sun[3];
++	if (gl_timed)
++		globe_sun(sun, gl_now);
++	else
++		for (unsigned k = 0; k < 3u; ++k)	// no clock: light from the upper left
++			sun[k] = (int16_t)((v->m[2][k] * 3 + v->m[1][k] * 2 - v->m[0][k] * 2) / 4);
++	int unit = GLOBE_ONE * 16 / radius;
++	for (int dy = -radius; dy <= radius; ++dy) {
++		int n[3] = { 0, -(dy * unit >> 4), 0 };
++		int half = (int)globe_root((uint32_t)(radius * radius + radius - dy * dy));
++		unsigned land = 0, light = 0;
++		bool ice = false, have = false;
++		for (int dx = -half; dx <= half; dx += 2) {	// every other pixel is worked out, the ones between are blended
++			unsigned was_land = land, was_light = light;
++			n[0] = dx * unit >> 4;
++			int32_t left = GLOBE_ONE * GLOBE_ONE - n[0] * n[0] - n[1] * n[1];
++			n[2] = left > 0 ? (int)globe_root((uint32_t)left) : 0;
++			gl_ground(v, sun, n, &land, &light, &ice);
++			for (int side = have ? -1 : 0; side <= 0; ++side) {
++				unsigned l = side ? (was_land + land) / 2u : land, s = side ? (was_light + light) / 2u : light;
++				unsigned shade = ex_shade(dx + side + radius, dy + radius, s, 2u), c;
++				if (l >= 118u)
++					c = !ice ? GL_DARK_LAND + shade : shade == 0 ? GL_DARK_LAND : shade == 1u ? GL_ICE : GL_WHITE;
++				else
++					c = GL_NIGHT + shade;
++				gfx_pixel(cx + dx + side, cy + dy, gl_color[c]);
++			}
++			have = true;
++		}
++	}
++}
++
++// Where the chosen satellite can be heard: the circle its horizon draws on the ground
++__attribute__((noinline)) static void gl_circle(int cx, int cy, int radius, const globe_view_t *v)
++{
++	const int16_t *p = gl->at[gl_pick];
++	int far = (int)globe_root((uint32_t)(p[0] * p[0]) + (uint32_t)(p[1] * p[1]) + (uint32_t)(p[2] * p[2]));
++	if (far <= GLOBE_R)
++		return;
++	int c = GLOBE_R * GLOBE_ONE / far, s = (int)globe_root((uint32_t)(GLOBE_ONE * GLOBE_ONE - c * c));
++	int u[3], a[3], b[3], px = 0, py = 0;
++	for (unsigned k = 0; k < 3u; ++k)
++		u[k] = p[k] * GLOBE_ONE / far;
++	int flat = (int)globe_root((uint32_t)(u[0] * u[0] + u[1] * u[1]));
++	a[0] = flat ? -u[1] * GLOBE_ONE / flat : GLOBE_ONE;
++	a[1] = flat ? u[0] * GLOBE_ONE / flat : 0;
++	a[2] = 0;
++	b[0] = (u[1] * a[2] - u[2] * a[1]) / GLOBE_ONE;
++	b[1] = (u[2] * a[0] - u[0] * a[2]) / GLOBE_ONE;
++	b[2] = (u[0] * a[1] - u[1] * a[0]) / GLOBE_ONE;
++	bool was = false;
++	for (unsigned i = 0; i <= 48u; ++i) {
++		int16_t q[3];
++		int ca = globe_cos(i * 65536u / 48u), sa = globe_sin(i * 65536u / 48u), x, y;
++		for (unsigned k = 0; k < 3u; ++k)
++			q[k] = (int16_t)((u[k] * c + (a[k] * ca + b[k] * sa) / GLOBE_ONE * s) / GLOBE_ONE * GLOBE_R / GLOBE_ONE);
++		bool front = v->m[2][0] * q[0] + v->m[2][1] * q[1] + v->m[2][2] * q[2] > 0 && gl_spot(v, q, radius, &x, &y);
++		if (front && was)
++			gl_line(cx + px, cy + py, cx + x, cy + y, gl_color[gl_here ? GL_GREEN : GL_WHITE], !gl_here);
++		was = front;
++		px = x;
++		py = y;
++	}
++}
++
++__attribute__((noinline)) static void gl_satellites(int cx, int cy, int radius, const globe_view_t *v)
++{
++	int x, y, px = 0, py = 0;
++	for (unsigned n = 0; n < gl_loaded; ++n) {	// the chosen one last, on top
++		unsigned i = (gl_pick + 1u + n) % gl_loaded;
++		bool chosen = i == gl_pick, was = false;
++		int32_t oldest = gl_slot - GL_TRAIL + 1;
++		for (int32_t s = gl_first > oldest ? gl_first : oldest; s <= gl_slot && gl_slot >= 0; ++s) {
++			bool seen = gl_spot(v, gl->trail[s % GL_TRAIL][i], radius, &x, &y);
++			if (seen && was)
++				gl_line(cx + px, cy + py, cx + x, cy + y, gl_color[chosen && gl_slot - s < 14 ? GL_SAT : GL_TAIL],
++					gl_slot - s > (chosen ? 18 : 10));
++			was = seen;
++			px = x;
++			py = y;
++		}
++		if (!gl_spot(v, gl->at[i], radius, &x, &y))
++			continue;
++		x += cx;
++		y += cy;
++		if (was)
++			gl_line(cx + px, cy + py, x, y, gl_color[chosen ? GL_SAT : GL_TAIL], false);
++		int size = chosen ? 3 : 1;
++		for (int k = -size; k <= size; ++k) {
++			int w = size - (k < 0 ? -k : k);
++			gfx_hline(x - w, y + k, 2 * w + 1, gl_color[GL_SAT]);
++		}
++		if (chosen)
++			gfx_fill(x - 1, y - 1, 3, 3, gl_color[GL_WHITE]);
++	}
++}
++
++static void gl_text(int y, const font_t *f, const char *left, const char *right, color_t c)
++{
++	gfx_text(f, 2, y, left, c);
++	if (right)
++		ex_text_right(y, f, right, ui_col.dim);
++}
++
++__attribute__((noinline)) static void gl_words(int y)
++{
++	const font_t *f = ui_layout.small, *tiny = ui_layout.tiny;
++	char t[28], r[16];
++	sbuf_t b;
++	if (!gl_count) {
++		gl_text(y, f, "No satellites loaded", NULL, ui_col.fg);
++		gl_text(y + f->h + 1, tiny, "Load them on the PC page", NULL, ui_col.dim);
++		gl_text(y + f->h + tiny->h + 2, tiny, "Satellite TLE Update", NULL, ui_col.dim);
++		return;
++	}
++	sb_init(&b, r, sizeof r);
++	sb_u32(&b, gl_pick + 1u, 1);
++	sb_chr(&b, '/');
++	sb_u32(&b, gl_count, 1);
++	gl_text(y, f, gl_pick < gl_loaded ? gl->name[gl_pick] : "", r, ui_col.fg);
++	y += f->h + 1;
++	if (!gl_timed) {
++		gl_text(y, f, "Waiting for GPS time", NULL, ui_col.dim);
++		return;
++	}
++	if (!gl_shown) {
++		gl_text(y, f, gl_loaded < gl_count ? "Loading" : "Orbit data too old", NULL, ui_col.dim);
++		return;
++	}
++	sb_init(&b, t, sizeof t);
++	color_t c = ui_col.fg;
++	if (gl_here) {
++		sb_str(&b, "Over you now");
++		c = gl_color[GL_GREEN];
++	} else if (gl_pass > 1u) {
++		uint32_t min = (uint32_t)((int64_t)gl_pass > gl_now ? gl_pass - gl_now + 59 : 0) / 60u;
++		sb_str(&b, "Reaches you in ");
++		if (min >= 60u) {
++			sb_u32(&b, min / 60u, 1);
++			sb_str(&b, "h ");
++		}
++		sb_u32(&b, min % 60u, 1);
++		sb_chr(&b, 'm');
++	} else {
++		sb_str(&b, gl_pass ? "Not here today" : "Finding next pass");
++	}
++	gl_text(y, gfx_text_width(f, t) < gfx_width() - 4 ? f : tiny, t, NULL, c);
++	y += f->h + 1;
++	sb_init(&b, t, sizeof t);
++	sb_u32(&b, gl_height, 1);
++	sb_str(&b, " km up");
++	sb_init(&b, r, sizeof r);
++	sb_u32(&b, gl_speed, 1);
++	sb_str(&b, " km/h");
++	gl_text(y, tiny, t, r, ui_col.dim);
++}
++
++static void gl_draw(void)
++{
++	const font_t *f = ui_layout.small, *tiny = ui_layout.tiny;
++	int w = gfx_width();
++	gfx_clear(ui_col.bg);
++	if (!ui_backlight())
++		return;				// the once-a-second redraw in the dark; waking up draws again
++	gfx_reserve_colors(gl_color, GL_COLORS);
++	int y = ui_draw_top(ui_view(), &ui_st, "Live globe", gl_fast ? "x60" : NULL) + 1;
++	int words = ui_layout.hint_y - 2 * f->h - tiny->h - 4, h = words - y - 1, room = h < w ? h : w;
++	if (room >= 40) {
++		int radius = room * 10 / 25, cx = w / 2, cy = y + h / 2, x, yy;
++		globe_view_t ground, space;
++		globe_look(&ground, gl_lat, gl_lon);
++		globe_look(&space, gl_lat, gl_lon + gl_gst);
++		gfx_clip(0, y, w, h);
++		for (unsigned i = 0; i < 46u; ++i)	// stars
++			gfx_pixel((int)(sp_hash(i, 1) * (unsigned)w / 256u), y + (int)(sp_hash(i, 2) * (unsigned)h / 256u),
++				gl_color[i % 5u ? GL_ICE : GL_WHITE]);
++		gl_earth(cx, cy, radius, &ground);
++		int16_t home[3];
++		for (unsigned k = 0; k < 3u; ++k)
++			home[k] = (int16_t)(gl_home[k] / (GLOBE_ONE / GLOBE_R));
++		if (gl_shown)
++			gl_circle(cx, cy, radius, &space);
++		if (gl_spot(&ground, home, radius, &x, &yy)) {
++			int big = gl_here && (ui_st.now_ms / 400u & 1u) ? 3 : 1;
++			gfx_fill(cx + x - big, cy + yy - big, 2 * big + 1, 2 * big + 1, gl_color[gl_here ? GL_GREEN : GL_WHITE]);
++		}
++		if (gl_timed && gl_loaded)
++			gl_satellites(cx, cy, radius, &space);
++		gfx_clip_off();
++	}
++	gl_words(words);
++	ui_draw_bottom(&ui_st, !gl_count ? "Back" : gl_follow ? "OK turn 1 fast 0 tune" : "OK follow 1 fast 0 tune");
++	ui_draw_banner(&ui_st);
++}
++
++static const ui_scr_def_t live_globe_screen = {
++	.name = "live-globe", .flags = SF_FIELD, .draw = gl_draw, .key = gl_key, .enter = gl_enter, .leave = ex_leave,
++};
 diff --git a/core/ui/ui.c b/core/ui/ui.c
 index 688ec61de9268fd5954a62e86a70f8dc6bf3c570..5794437598f1ce093b3c82449ba9aafc55554ff8 100644
 --- a/core/ui/ui.c
@@ -2966,7 +4632,7 @@ index 3f58dc567d688518be317057f9922680588b6aa5..4f51b8371d7e4de9526b4b08e269328a
  	if (soft_off && view->hotspot)
  		soft_off_exit();	// the host started hotspot mode: wake, the receiver has to work
 diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
-index 6c2e6939f9dcd1b6bc68fda785d9fe94bb55f060..9f5baf08ee5eeca01c4b2980a48603c9b5395839 100644
+index 6c2e6939f9dcd1b6bc68fda785d9fe94bb55f060..3458c5d261f6a553139ccafcf436a5e92b8e2ba4 100644
 --- a/core/ui/ui_menus.c
 +++ b/core/ui/ui_menus.c
 @@ -6663,9 +6663,7 @@ static void splash_preview_draw(void)
@@ -3039,7 +4705,7 @@ index 6c2e6939f9dcd1b6bc68fda785d9fe94bb55f060..9f5baf08ee5eeca01c4b2980a48603c9
  static uint8_t wf_lut_b0[320], wf_lut_f[320];
  static int wf_lut_w;
  static uint8_t audio_next, audio_count, audio_seq, audio_epoch, spec_decay;
-@@ -10461,14 +10467,44 @@ static void pc_signal_select(uint16_t row, bool hold)
+@@ -10461,14 +10467,48 @@ static void pc_signal_select(uint16_t row, bool hold)
      else if (row == signal_tools_count()) ui_push(SCR_APRS_SONDE, 0);
  }
  #endif
@@ -3052,27 +4718,31 @@ index 6c2e6939f9dcd1b6bc68fda785d9fe94bb55f060..9f5baf08ee5eeca01c4b2980a48603c9
  #else
 -    .count = signal_tools_count, .item = signal_tools_item, .select = signal_tools_select,
 +#define EX_BASE(what) signal_tools_##what
-+#endif
-+#define EX_TOOLS (CONFIG_MONITOR_SCAN ? 6u : 0u)
+ #endif
++#define EX_TOOLS (CONFIG_MONITOR_SCAN ? CONFIG_SATELLITE_TLE ? 8u : 7u : 0u)
 +static uint16_t ex_tools_count(void) { return EX_BASE(count)() + EX_TOOLS; }
 +static void ex_tools_item(uint16_t row, ui_item_t *it)
 +{
 +#if CONFIG_MONITOR_SCAN
 +	static const char *const names[] = { "Band waterfall", "Night watch", "Spirit box", "Signal hunter", "Daisy",
-+		"Waterfall pictures" };
++		"Waterfall pictures", "Smart scan", "Live globe" };
 +	if (row >= EX_BASE(count)()) {
 +		if (row < ex_tools_count())
 +			str_copy(it->label, sizeof it->label, names[row - EX_BASE(count)()]);
 +		return;
 +	}
- #endif
++#endif
 +	EX_BASE(item)(row, it);
 +}
 +static void ex_tools_select(uint16_t row, bool hold)
 +{
 +#if CONFIG_MONITOR_SCAN
 +	static const uint8_t screens[] = { SCR_BAND_WATERFALL, SCR_NIGHT_WATCH, SCR_SPIRIT_BOX,
-+		SCR_SIGNAL_HUNTER, SCR_DAISY, SCR_PICTURES };
++		SCR_SIGNAL_HUNTER, SCR_DAISY, SCR_PICTURES, SCR_SMART_SCAN,
++#if CONFIG_SATELLITE_TLE
++		SCR_LIVE_GLOBE,
++#endif
++	};
 +	if (row >= EX_BASE(count)()) {
 +		dy_pic = 0;
 +		if (row < ex_tools_count())
@@ -3089,13 +4759,17 @@ index 6c2e6939f9dcd1b6bc68fda785d9fe94bb55f060..9f5baf08ee5eeca01c4b2980a48603c9
  };
  #endif
  
-@@ -13176,6 +13212,12 @@ const ui_scr_def_t *const ui_scr[SCR_COUNT] = {
+@@ -13176,6 +13216,16 @@ const ui_scr_def_t *const ui_scr[SCR_COUNT] = {
  #if CONFIG_MONITOR_SCAN
  	[SCR_MONITOR_SCAN] = &monitor_scan_screen,
  	[SCR_RF_WATERFALL] = &rf_waterfall_screen,
 +	[SCR_BAND_WATERFALL] = &band_waterfall_screen,
 +	[SCR_NIGHT_WATCH] = &night_watch_screen,
 +	[SCR_SPIRIT_BOX] = &spirit_box_screen,
++	[SCR_SMART_SCAN] = &smart_scan_screen,
++#if CONFIG_SATELLITE_TLE
++	[SCR_LIVE_GLOBE] = &live_globe_screen,
++#endif
 +	[SCR_SIGNAL_HUNTER] = &signal_hunter_screen,
 +	[SCR_DAISY] = &daisy_screen,
 +	[SCR_PICTURES] = &pictures_screen,
@@ -3103,19 +4777,22 @@ index 6c2e6939f9dcd1b6bc68fda785d9fe94bb55f060..9f5baf08ee5eeca01c4b2980a48603c9
  #if CONFIG_CW
  	[SCR_MORSE] = &morse_screen,
 diff --git a/core/ui/ui_nav.h b/core/ui/ui_nav.h
-index 8240b516926df94355d323ff1bebed52916873bf..ff507c1356bf03a63c379e689c65f6f3cc379c0e 100644
+index 8240b516926df94355d323ff1bebed52916873bf..66e9a27bb11bc83259642b7dac1e6f1c769ab8f3 100644
 --- a/core/ui/ui_nav.h
 +++ b/core/ui/ui_nav.h
-@@ -95,7 +95,7 @@ typedef enum {
+@@ -95,7 +95,10 @@ typedef enum {
  	SCR_DTMF_MEMORY,
  #endif
  #if CONFIG_MONITOR_SCAN
 -	SCR_RF_WATERFALL,
-+	SCR_RF_WATERFALL, SCR_BAND_WATERFALL, SCR_NIGHT_WATCH, SCR_SPIRIT_BOX, SCR_SIGNAL_HUNTER, SCR_DAISY, SCR_PICTURES,
++	SCR_RF_WATERFALL, SCR_BAND_WATERFALL, SCR_NIGHT_WATCH, SCR_SPIRIT_BOX, SCR_SIGNAL_HUNTER, SCR_DAISY, SCR_PICTURES, SCR_SMART_SCAN,
++#if CONFIG_SATELLITE_TLE
++	SCR_LIVE_GLOBE,
++#endif
  #endif
  #if CONFIG_CW
  	SCR_DTMF_RX, SCR_RTTY_RX, SCR_PSK_RX, SCR_VIS_RX, SCR_AUDIO_FFT, SCR_PAGING_ALPHA, SCR_PAGING_NUMERIC, SCR_DATA_KB, SCR_TG_DIAL,
-@@ -187,6 +187,9 @@ extern const ui_scr_def_t ui_rssi_graph_screen;
+@@ -187,6 +190,9 @@ extern const ui_scr_def_t ui_rssi_graph_screen;
  void ui_rssi_reset(void);
  void ui_rssi_tick(const radio_view_t *v, uint32_t now_ms);
  #endif
@@ -3440,6 +5117,36 @@ index 75b71bce83a2d132a83bee05b95e69a0d3680133..704fe7549536e48df1426b6fc08e758e
  void ui_draw_splash(const char *board_name, const char *version, const char *line1, const char *line2);
  // Built-in artwork only. The loader must keep both status lines visible and avoid codeplug reads.
  void ui_draw_builtin_splash(const char *board_name, const char *version, const char *line1, const char *line2);
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+index 9a01cc94bbae7e49f0fdeb1229cdb6ec22ef99cf..861ed5d44c9ac3120493e33fe3355d6d6936dbb1 100644
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -301,6 +301,7 @@ bool ui_svc_satellite_get(uint8_t index, satellite_record_t *record);
+ bool ui_svc_satellite_summary(uint8_t index, satellite_record_brief_t *summary);
+ uint32_t ui_svc_satellite_generation(void);
+ bool ui_svc_satellite_tle_age(uint32_t epoch, uint16_t *age_days);
++bool ui_svc_satellite_utc(int64_t *utc_s);	// the time from GPS or the computer, false without one
+ uint8_t ui_svc_satellite_selected(void);
+ bool ui_svc_satellite_select(uint8_t index);
+ bool ui_svc_satellite_track(bool enabled, uint8_t index);
+diff --git a/core/ui/ui_svc_stub.c b/core/ui/ui_svc_stub.c
+index fd5df652e2157fae2118e09180410d07b7b33f5e..5def421cd9f1dd0840d5526a5f04e440132c15cc 100644
+--- a/core/ui/ui_svc_stub.c
++++ b/core/ui/ui_svc_stub.c
+@@ -169,6 +169,7 @@ WEAK bool ui_svc_satellite_tle_age(uint32_t epoch, uint16_t *age_days)
+ 	return false;
+ }
+ WEAK uint32_t ui_svc_satellite_generation(void) { return 0u; }
++WEAK bool ui_svc_satellite_utc(int64_t *utc_s) { (void)utc_s; return false; }
+ WEAK uint8_t ui_svc_satellite_selected(void) { return SETTINGS_UNSET8; }
+ WEAK bool ui_svc_satellite_select(uint8_t index) { (void)index; return false; }
+ WEAK bool ui_svc_satellite_track(bool enabled, uint8_t index) { (void)enabled; (void)index; return false; }
+@@ -275,3 +276,5 @@ bool ui_svc_ram_set(uint8_t id, int32_t value)
+ 
+ WEAK int32_t ui_svc_setting_get(uint8_t id) { return ui_svc_ram_get(id); }
+ WEAK bool ui_svc_setting_set(uint8_t id, int32_t value) { return ui_svc_ram_set(id, value); }
++WEAK void settings_smart_changed(uint32_t now_ms) { (void)now_ms; }
++WEAK uint8_t ui_backlight(void) { return 100; }
 diff --git a/hal/hal_afsk.h b/hal/hal_afsk.h
 index 140ac0447c77aab7dc4676292b47a41f201eff71..1faf564ae99ca1d444d6ac78749292a1c0aeffdf 100644
 --- a/hal/hal_afsk.h
@@ -3559,7 +5266,7 @@ index 55fce4d9e965ea6d047a1b6e9e6a6191f0186b17..94f6420ebb1a43cf03856e778f03a6fe
  #if (CONFIG_APRS_RX || CONFIG_CW) && CONFIG_DMR
  	.rx_rate_hz = HRC7000_FM_RX_RATE,
 diff --git a/tests/host/Makefile b/tests/host/Makefile
-index 5a0e24baa8fb0e42988eb48740acf970964a270e..8daaf0a8517443124141e6be18c51da645b3f76d 100644
+index 5a0e24baa8fb0e42988eb48740acf970964a270e..82a3ace52fb712ac00e9b4c528296f35476333dc 100644
 --- a/tests/host/Makefile
 +++ b/tests/host/Makefile
 @@ -374,7 +374,7 @@ T3RADIO := $(CORE)/radio/radio_trunk.c $(CORE)/radio/radio_trunk_cp.c $(CORE)/co
@@ -3567,7 +5274,7 @@ index 5a0e24baa8fb0e42988eb48740acf970964a270e..8daaf0a8517443124141e6be18c51da6
             $(CORE)/dmr/trunk/t3_plan.c sim/codeplug_copy_stub.c
  # With the DMR call stack, the AMBE voice glue and the simulated modem behind board.dmr
 -RFEAT   := $(CORE)/radio/scan.c $(CORE)/radio/beep.c $(CORE)/radio/sigtone.c $(CORE)/radio/battery.c $(CORE)/radio/roam.c $(CORE)/radio/radio_am.c $(CORE)/radio/radio_bcast.c \
-+RFEAT   := $(CORE)/radio/airpic.c $(CORE)/radio/scan.c $(CORE)/radio/beep.c $(CORE)/radio/sigtone.c $(CORE)/radio/battery.c $(CORE)/radio/roam.c $(CORE)/radio/radio_am.c $(CORE)/radio/radio_bcast.c \
++RFEAT   := $(CORE)/radio/airpic.c $(CORE)/radio/smartscan.c $(CORE)/radio/scan.c $(CORE)/radio/beep.c $(CORE)/radio/sigtone.c $(CORE)/radio/battery.c $(CORE)/radio/roam.c $(CORE)/radio/radio_am.c $(CORE)/radio/radio_bcast.c \
             $(CORE)/radio/vibe.c $(CORE)/radio/mic_gain.c $(CORE)/radio/ref_trim.c $(CORE)/radio/pa_keyup.c $(CORE)/codeplug/codeplug_talk.c $(CORE)/codeplug/zone_shift.c \
             $(CORE)/codeplug/zone_settle.c \
             $(CORE)/radio/radio_sfr.c $(CORE)/radio/radio_cwid.c $(CORE)/radio/tx_limit.c $(T3RADIO)
@@ -3576,7 +5283,7 @@ index 5a0e24baa8fb0e42988eb48740acf970964a270e..8daaf0a8517443124141e6be18c51da6
  # The About page's data header, as the firmware build makes it (tools/gen_about.py; the STM32F4 list stands in)
  ABOUT_H := out/gen/rfoundry_about.h
 -UIAPP += $(CORE)/radio/freq_copy.c
-+UIAPP += $(CORE)/radio/freq_copy.c $(CORE)/radio/airpic.c
++UIAPP += $(CORE)/radio/freq_copy.c $(CORE)/radio/airpic.c $(CORE)/radio/smartscan.c $(CORE)/satellite/orbit.c $(CORE)/satellite/globe.c
  $(shell python3 $(ROOT)/tools/gen_about.py $(ROOT)/AUTHORS $(ROOT)/platform/stm32f4/THIRD_PARTY $(ABOUT_H) >/dev/null)
  UIFLAGS := -std=gnu99 -Wall -Wextra -Wno-unused-parameter -Wshadow -g $(COVFLAGS) $(SANFLAGS) -I$(CORE) -I$(ROOT)/hal -I. -Iout/gen \
             '-DGFX_FB_BYTES=(320u*320u*2u)' -DGFX_MAX_ROWS=320 -DCONFIG_FONT_XL=1 -DFONT_BOTH -DGFX_INDEXED=1 -DGFX_FIT_TRACE
@@ -3584,15 +5291,24 @@ index 5a0e24baa8fb0e42988eb48740acf970964a270e..8daaf0a8517443124141e6be18c51da6
  .PHONY: run-utm
  
  # Explicit target: built after the optional radio API patches are loaded, without RF hardware.
-+uiExplorerTest: uiExplorerTest.c $(UIDEPS) $(CORE)/ui/explorer_ui.inc
-+	$(CC) $(UIFLAGS) -DCONFIG_RTC=1 -DCONFIG_MONITOR_SCAN=1 -DCONFIG_CW=1 -DCONFIG_P25=1 -DCONFIG_NXDN=1 -DCONFIG_YSF=1 \
++uiExplorerTest: uiExplorerTest.c $(UIDEPS) $(CORE)/ui/explorer_ui.inc $(CORE)/ui/globe_ui.inc
++	$(CC) $(UIFLAGS) -DCONFIG_SATELLITE_TLE=1 -DCONFIG_DEBUGLINK=1 -DCONFIG_RTC=1 -DCONFIG_MONITOR_SCAN=1 -DCONFIG_CW=1 -DCONFIG_P25=1 -DCONFIG_NXDN=1 -DCONFIG_YSF=1 \
 +		-o $@ uiExplorerTest.c $(UIAPP) -lz -lm
-+uiExplorerTestCat: uiExplorerTest.c $(UIDEPS) $(CORE)/ui/explorer_ui.inc
-+	$(CC) $(UIFLAGS) -DCONFIG_RTC=1 -DCONFIG_UI_KAWAII=1 -DCONFIG_FONT_AA=1 -DCONFIG_FONT_BIG=1 -DCONFIG_RSSI_GRAPH=1 -DCONFIG_MONITOR_SCAN=1 -DCONFIG_CW=1 -DCONFIG_P25=1 -DCONFIG_NXDN=1 -DCONFIG_YSF=1 \
++uiExplorerTestCat: uiExplorerTest.c $(UIDEPS) $(CORE)/ui/explorer_ui.inc $(CORE)/ui/globe_ui.inc
++	$(CC) $(UIFLAGS) -DCONFIG_SATELLITE_TLE=1 -DCONFIG_DEBUGLINK=1 -DCONFIG_RTC=1 -DCONFIG_UI_KAWAII=1 -DCONFIG_FONT_AA=1 -DCONFIG_FONT_BIG=1 -DCONFIG_RSSI_GRAPH=1 -DCONFIG_MONITOR_SCAN=1 -DCONFIG_CW=1 -DCONFIG_P25=1 -DCONFIG_NXDN=1 -DCONFIG_YSF=1 \
 +		-o $@ uiExplorerTest.c $(UIAPP) -lz -lm
  uiSignalToolsTest: UIFLAGS += -DCONFIG_DTMF_MEMORY=1
  uiSignalToolsTest: uiSignalToolsTest.c $(UIDEPS)
  	$(CC) $(UIFLAGS) -DCONFIG_MONITOR_SCAN=1 -DCONFIG_CW=1 -DCONFIG_P25=1 -DCONFIG_NXDN=1 -DCONFIG_YSF=1 \
+@@ -1689,7 +1695,7 @@ TESTS   += settingsTest
+ 
+ PINTEST := $(CORE)/settings/settings_pin.c $(CORE)/crypto/aes256.c
+ settingsTest: settingsTest.c $(STORE) $(PINTEST) $(wildcard $(CORE)/storage/*.h $(CORE)/settings/*.h sim/sim_flash.h)
+-	$(CC) $(CFLAGS) -I$(ROOT)/hal -I. -DCONFIG_STARTUP_PIN=1 -Wshadow -o $@ settingsTest.c $(STORE) $(PINTEST)
++	$(CC) $(CFLAGS) -I$(ROOT)/hal -I. -DCONFIG_STARTUP_PIN=1 -Wshadow -o $@ settingsTest.c $(STORE) $(PINTEST) $(CORE)/radio/smartscan.c
+ 
+ run: run-settings
+ run-settings: settingsTest spiNorTest spiNandTest nandSectorsTest
 diff --git a/tests/host/cwRequestTest.py b/tests/host/cwRequestTest.py
 index 93f8d79c952e96e41dd836dbbaef71a43ad0e41e..8f31307a569a343c8435348501fd96227efe6b4d 100644
 --- a/tests/host/cwRequestTest.py
@@ -3619,10 +5335,18 @@ index 93f8d79c952e96e41dd836dbbaef71a43ad0e41e..8f31307a569a343c8435348501fd9622
      CHECK(sends == before);
  
 diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
-index ed5699842d9b5c6467c59744620b093182138fae..c0c12fce0be9514f532dcbb85c5b972c205f1b02 100644
+index ed5699842d9b5c6467c59744620b093182138fae..9d71e01b94a56e322a6e9fcc0a68630af517c9b1 100644
 --- a/tests/host/radioCoreTest.c
 +++ b/tests/host/radioCoreTest.c
-@@ -304,7 +304,19 @@ static bool afsk_tx_start(const uint8_t *tones, uint16_t nbits, uint16_t baud, u
+@@ -11,6 +11,7 @@
+ #include <math.h>
+ #endif
+ #include "board.h"
++#include "radio/smartscan.h"
+ #include "radio/radio_sm.h"
+ #include "codeplug/codeplug_modes.h"
+ #if CONFIG_APRS
+@@ -304,7 +305,19 @@ static bool afsk_tx_start(const uint8_t *tones, uint16_t nbits, uint16_t baud, u
  static bool afsk_tx_busy(void) { return false; }
  static void afsk_tx_stop(void) {}
  #endif
@@ -3642,7 +5366,7 @@ index ed5699842d9b5c6467c59744620b093182138fae..c0c12fce0be9514f532dcbb85c5b972c
  #if (CONFIG_CW && !CONFIG_APRS) || (CONFIG_APRS_AFSK && CONFIG_APRS_DMR && CONFIG_P25 && CONFIG_NXDN && CONFIG_YSF)
  	.tx_start = afsk_tx_start, .tx_busy = afsk_tx_busy, .tx_stop = afsk_tx_stop,
  #endif
-@@ -15144,6 +15156,121 @@ static void test_centered_rf(void)
+@@ -15144,6 +15157,271 @@ static void test_centered_rf(void)
      CHECK(!scan_hw_rx_only && hw.rx_hz==center && !sm.view.monitor_scan.spectrum_only);
  }
  
@@ -3761,10 +5485,160 @@ index ed5699842d9b5c6467c59744620b093182138fae..c0c12fce0be9514f532dcbb85c5b972c
 +	CHECK(!radio_sm_monitor_start(&sm, &cfg, now) && !scan_hw_rx_only);
 +}
 +
++// Smart scan on a made-up band: up to four signals that come and go, each spilling into its neighbors
++static struct { uint32_t hz; int dbm; bool on; } smart_air[4];
++static void smart_run(unsigned ms)
++{
++	for (unsigned t = 0; t < ms; t += 10) {
++		hw.st.rssi_dbm = -118;
++		hw.st.noise = 255;
++		for (unsigned i = 0; i < 4; ++i) {
++			uint32_t off = hw.rx_hz > smart_air[i].hz ? hw.rx_hz - smart_air[i].hz : smart_air[i].hz - hw.rx_hz;
++			int dbm = smart_air[i].dbm - (int)(off / 12500u) * 25;
++			if (smart_air[i].on && off <= 12500u && dbm > hw.st.rssi_dbm) {
++				hw.st.rssi_dbm = (int16_t)dbm;
++				hw.st.noise = 0;
++			}
++		}
++		run(10);
++	}
++}
++
++static void test_smart_scan(void)
++{
++	setup_codeplug(); start();
++	uint32_t saved = hw.rx_hz;
++	const struct mc_cfg cfg = { .lo = 144000000, .hi = 146000000, .step = 12500, .threshold = -110, .filter = MC_ANALOG,
++		.spectrum_only = true, .band = true, .hop_flags = RADIO_SWEEP_SMART };
++	const radio_monitor_view_t *v = &sm.view.monitor_scan;
++	const uint32_t busy = 145600000, other = 144800000;
++	smart_forget();
++	smart_air[0].hz = busy; smart_air[0].dbm = -60;
++	smart_air[1].hz = other; smart_air[1].dbm = -84;
++	CHECK(radio_sm_monitor_start(&sm, &cfg, now));
++	smart_run(20000);
++	CHECK(!smart_table[0].hz && !v->manual_audio);
++	// It stops on the middle of the signal, not on the step before, with the speaker on; learns it; waits for an answer
++	smart_air[0].on = true;
++	unsigned t = 0;
++	for (; t < 20000 && !v->manual_audio; t += 10)
++		smart_run(10);
++	CHECK(v->manual_audio && hw.rx_hz == busy && hw.audio);
++	smart_run(1000);
++	CHECK(smart_table[0].hz == busy && smart_table[0].count == 1 && !smart_table[1].hz);
++	smart_air[0].on = false;
++	smart_run(1500);
++	CHECK(v->manual_audio);
++	smart_air[0].on = true;
++	smart_run(1000);
++	smart_air[0].on = false;
++	smart_run(2300);
++	CHECK(v->manual_audio && hw.rx_hz == busy);
++	smart_run(500);
++	CHECK(!v->manual_audio && !hw.audio && smart_table[0].count == 1);
++	// Learned: found again far sooner than a whole sweep takes, and heard more often than once
++	unsigned worst = 0;
++	for (unsigned n = 0; n < 8; ++n) {
++		smart_run(700 + n * 130);
++		smart_air[0].on = true;
++		for (t = 0; t < 20000 && !v->manual_audio; t += 10)
++			smart_run(10);
++		CHECK(hw.rx_hz == busy);
++		if (t > worst)
++			worst = t;
++		smart_run(400);
++		smart_air[0].on = false;
++		smart_run(3000);
++		CHECK(!v->manual_audio);
++	}
++	if (worst > 1000) printf("smart scan: found after %u ms\n", worst);
++	CHECK(worst <= 1000 && smart_table[0].count == 9);
++	// The sweep still finds new ones, and a tick of noise is not learned
++	smart_air[1].on = true;
++	for (t = 0; t < 30000 && !v->manual_audio; t += 10)
++		smart_run(10);
++	CHECK(hw.rx_hz == other);
++	smart_air[1].on = false;
++	smart_run(400);
++	CHECK(!v->manual_audio && !smart_table[1].hz);
++	smart_air[1].on = true;
++	for (t = 0; t < 30000 && smart_table[1].count < 1; t += 10)
++		smart_run(10);
++	CHECK(smart_table[1].hz == other);
++	// The user stays on it although it ends, then goes on
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_LISTEN | (int32_t)((other - cfg.lo) / cfg.step << 8));
++	smart_air[1].on = false;
++	smart_run(9000);
++	CHECK(v->manual_audio && hw.rx_hz == other && hw.audio);
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_RESUME);
++	CHECK(!v->manual_audio);
++	// Ignored: never again
++	smart_air[1].on = true;
++	for (t = 0; t < 30000 && !v->manual_audio; t += 10)
++		smart_run(10);
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_IGNORE);
++	CHECK(!v->manual_audio && smart_ignored(other) && !smart_ignored(busy));
++	for (t = 0; t < 25000; t += 10) {
++		smart_run(10);
++		if (v->manual_audio)
++			break;
++	}
++	CHECK(t >= 25000);
++	smart_air[1].on = false;
++	// One that never ends is left after a minute and passed over, until it has been quiet
++	smart_air[2].hz = 144300000; smart_air[2].dbm = -90; smart_air[2].on = true;
++	for (t = 0; t < 20000 && !v->manual_audio; t += 10)
++		smart_run(10);
++	CHECK(hw.rx_hz == 144300000);
++	smart_run(59000);
++	CHECK(v->manual_audio);
++	smart_run(1500);
++	CHECK(!v->manual_audio);
++	for (t = 0; t < 25000 && !v->manual_audio; t += 10)
++		smart_run(10);
++	CHECK(t >= 25000);
++	smart_air[2].on = false;
++	smart_run(9000);
++	smart_air[2].on = true;
++	for (t = 0; t < 20000 && !v->manual_audio; t += 10)
++		smart_run(10);
++	CHECK(hw.rx_hz == 144300000 && v->manual_audio);
++	req(RREQ_PTT, 1); run(100); req(RREQ_PTT, 0);
++	CHECK(!hw.keyed && hw.tx_calls == 0);
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_FORGET);
++	CHECK(!smart_table[0].hz);
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_STOP);
++	CHECK(hw.rx_hz == saved && !scan_hw_rx_only && hw.tx_calls == 0);
++	memset(smart_air, 0, sizeof smart_air);
++
++	// The table alone: turns in proportion and nobody forgotten; full, the least used makes room, never an ignored one
++	smart_forget();
++	for (unsigned i = 0; i < 40; ++i)
++		smart_heard(145000000, 1000);
++	smart_heard(145012500, 1000);
++	unsigned turns = 0;
++	for (unsigned i = 0; i < 1000; ++i)
++		turns += smart_pick(144000000, 146000000, 12500) == 145000000;
++	CHECK(turns > 700 && turns < 950);
++	CHECK(smart_pick(430000000, 440000000, 12500) == 0 && smart_pick(144006250, 146006250, 12500) == 0);
++	smart_ignore(145012500);
++	for (unsigned i = 0; i < 60; ++i)
++		smart_heard(430000000 + i * 12500, 2000);
++	CHECK(smart_ignored(145012500) && smart_table[0].hz == 145000000 && smart_table[SMART_MAX - 1].hz);
++	uint8_t hot = smart_table[0].heat;
++	for (unsigned i = 1; i < 200; ++i)
++		smart_age(now + i * 700000u);
++	CHECK(hot > 200 && smart_table[0].heat == 0 && smart_table[0].count == 40);
++	smart_table[3].hz = 5; smart_table[4] = smart_table[0];
++	smart_check();
++	CHECK(smart_table[SMART_MAX - 3].hz && !smart_table[SMART_MAX - 2].hz);
++	smart_forget();
++}
++
  static void test_monitor_scan(void)
  {
  	setup_codeplug();
-@@ -15797,6 +15924,279 @@ static void test_cw_rf(void)
+@@ -15797,6 +16075,279 @@ static void test_cw_rf(void)
  }
  #endif
  
@@ -4044,7 +5918,7 @@ index ed5699842d9b5c6467c59744620b093182138fae..c0c12fce0be9514f532dcbb85c5b972c
  #if CONFIG_MONITOR_SCAN && (CONFIG_P25 || CONFIG_NXDN || CONFIG_M17 || CONFIG_DSTAR)
  static bool monitor_profile(uint8_t mode, uint8_t variant)
  {
-@@ -15896,6 +16296,10 @@ int main(int argc, char **argv)
+@@ -15896,6 +16447,10 @@ int main(int argc, char **argv)
  	test_signal_data_tx();
  #endif
  	test_cw_rf();
@@ -4055,11 +5929,12 @@ index ed5699842d9b5c6467c59744620b093182138fae..c0c12fce0be9514f532dcbb85c5b972c
  #endif
  #if (CONFIG_P25 && CONFIG_NXDN && CONFIG_YSF) || CONFIG_M17 || CONFIG_DSTAR
  	if (argc == 2)
-@@ -15909,6 +16313,7 @@ int main(int argc, char **argv)
+@@ -15909,6 +16464,8 @@ int main(int argc, char **argv)
  #if CONFIG_MONITOR_SCAN
  	test_monitor_scan();
  	test_fast_waterfall();
 +	test_explorer();
++	test_smart_scan();
  	test_centered_rf();
  	test_monitor_repeater_voice_without_lc(SCAN_OFF, false);
  	test_monitor_repeater_voice_without_lc(SCAN_OFF, true);
@@ -4200,11 +6075,112 @@ index 12cf2412d87ad7b3ddbbaee7c765fdbc5413a396..2f9535457cd6adf08a012b6955405274
  #endif
  	printf("# radioListenBandsTest: %d checks, %s\n", checks, failures ? "FAILED" : "PASSED");
  	return failures != 0;
+diff --git a/tests/host/settingsTest.c b/tests/host/settingsTest.c
+index 4c45463f4ff021935eb5c7434fde0f52c32562bf..308702a7ec7c2fbc0a29a07f401d0fad3d225cd6 100644
+--- a/tests/host/settingsTest.c
++++ b/tests/host/settingsTest.c
+@@ -12,6 +12,7 @@
+ #include "settings/settings.h"
+ #include "settings/settings_pin.h"
+ #include "sim/sim_flash.h"
++#include "radio/smartscan.h"
+ 
+ static int failures;
+ 
+@@ -1350,6 +1351,72 @@ static void test_startup_pin(void)
+ }
+ #endif
+ 
++// Smart scan's table travels with the settings: it survives switching off, many other saves and a power cut anywhere in
++// a save, is really forgotten when told to, and an older firmware's save beside it does no harm
++static void off_and_on(void)
++{
++	memset(smart_table, 0, sizeof smart_table);
++	boot();
++}
++
++static void test_smart_page(void)
++{
++	settings_t s;
++	sim_flash_create(FLASH_SIZE, &map);
++	off_and_on();
++	CHECK(settings_flush() && !smart_table[0].hz);
++	for (unsigned i = 0; i < 5; ++i)
++		smart_heard(145600000, 100);
++	smart_heard(446093750, 200);
++	smart_ignore(145787500);
++	const smart_entry_t was = smart_table[0];
++	settings_smart_changed(1000);
++	settings_poll(1000 + 60000);
++	off_and_on();
++	CHECK(memcmp(&smart_table[0], &was, sizeof was) == 0 && smart_table[1].hz == 446093750 && smart_ignored(145787500));
++	for (uint32_t i = 1; i <= 500; i++) {	// round the ring three times with ordinary changes
++		settings_begin()->vfo_rx_hz = 430000000u + i;
++		settings_end(i * 10);
++		CHECK(settings_flush());
++		if (i % 50 == 0)
++			off_and_on();
++	}
++	settings_read(&s);
++	CHECK(s.vfo_rx_hz == 430000500u && memcmp(&smart_table[0], &was, sizeof was) == 0 && smart_ignored(145787500));
++
++	uint8_t *snapshot = malloc(FLASH_SIZE);
++	memcpy(snapshot, sim_flash_data, FLASH_SIZE);
++	uint32_t from = sim_flash_units();
++	smart_heard(145600000, 300);
++	settings_smart_changed(2000);
++	CHECK(settings_flush());
++	uint32_t total = sim_flash_units() - from;
++	unsigned old_seen = 0, new_seen = 0;
++	for (uint32_t cut = 1; cut <= total; cut++) {
++		memcpy(sim_flash_data, snapshot, FLASH_SIZE);
++		off_and_on();
++		smart_heard(145600000, 300);
++		settings_smart_changed(2000);
++		sim_flash_cut_after(cut);
++		settings_flush();
++		off_and_on();
++		settings_read(&s);
++		CHECK(s.vfo_rx_hz == 430000500u);
++		old_seen += smart_table[0].count == 5;
++		new_seen += smart_table[0].count == 6;
++	}
++	CHECK(old_seen && new_seen && old_seen + new_seen == total);
++	free(snapshot);
++
++	smart_forget();
++	settings_smart_changed(3000);
++	CHECK(settings_flush());
++	off_and_on();
++	CHECK(!smart_table[0].hz);
++	settings_read(&s);
++	CHECK(s.vfo_rx_hz == 430000500u && sim_flash_violations() == 0);
++}
++
+ int main(void)
+ {
+ #if CONFIG_STARTUP_PIN
+@@ -1376,6 +1443,7 @@ int main(void)
+ 	test_settings_bad_records();
+ 	test_settings_worn_sector();
+ 	test_write_across_sectors();
++	test_smart_page();
+ 	sim_flash_free();
+ 	printf("# %s (%d failures)\n", failures ? "FAILED" : "PASSED", failures);
+ 	return failures ? 1 : 0;
 diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
-index 11eb9c7ec3ec68f8b9ea925b0737e290797de17d..a5ff32102508043aef7228915960317a170a7a74 100644
+index 11eb9c7ec3ec68f8b9ea925b0737e290797de17d..2f097d89c589de4d4a14738dcfea343c06abb804 100644
 --- a/tests/host/sim/ui_sim.c
 +++ b/tests/host/sim/ui_sim.c
-@@ -1901,6 +1901,43 @@ bool radio_req_monitor_spectrum(uint32_t lo,uint32_t hi,uint32_t step)
+@@ -99,6 +99,7 @@
+ #include "aprs/aprs_fmt.h"
+ #endif
+ #include "codeplug/codeplug_tag.h"
++#include "radio/smartscan.h"
+ #include "radio/radio_bcast.h"
+ #include "input/keyassign.h"
+ #if CONFIG_P25
+@@ -1901,6 +1902,43 @@ bool radio_req_monitor_spectrum(uint32_t lo,uint32_t hi,uint32_t step)
      view.monitor_scan.spectrum_continuous=view.monitor_scan.spectrum_only=true;
      changed();return true;
  }
@@ -4248,13 +6224,15 @@ index 11eb9c7ec3ec68f8b9ea925b0737e290797de17d..a5ff32102508043aef7228915960317a
  bool radio_req_monitor_scan_list(const uint32_t *hz, uint8_t count, uint16_t mask)
  {
  	(void)mask;
-@@ -1912,11 +1949,12 @@ void radio_req_monitor_scan(uint8_t command)
+@@ -1912,11 +1950,14 @@ void radio_req_monitor_scan(uint8_t command)
  	if (m->state == MC_OFF)
  		return;
  	switch (command) {
 -	case RADIO_MONITOR_STOP: m->state = MC_OFF; m->spectrum_only=m->spectrum_continuous=false; break;
 +	case RADIO_MONITOR_STOP: m->state = MC_OFF; m->spectrum_only=m->spectrum_continuous=m->band=m->manual_audio=false; break;
  	case RADIO_MONITOR_PAUSE: m->state = MC_PAUSED; break;
++	case RADIO_MONITOR_FORGET: smart_forget(); break;
++	case RADIO_MONITOR_IGNORE: smart_ignore(m->hz);	/* fall through */
  	case RADIO_MONITOR_SKIP:
  	case RADIO_MONITOR_RESUME:
  		m->state = MC_LISTEN;
@@ -4262,7 +6240,7 @@ index 11eb9c7ec3ec68f8b9ea925b0737e290797de17d..a5ff32102508043aef7228915960317a
  		m->mode = MC_UNKNOWN;
  		m->hz = sim_monitor_hi - m->hz >= sim_monitor_step ? m->hz + sim_monitor_step : sim_monitor_hi;
  		break;
-@@ -1927,10 +1965,22 @@ void radio_req_monitor_scan(uint8_t command)
+@@ -1927,10 +1968,22 @@ void radio_req_monitor_scan(uint8_t command)
  #endif
  
  #if CONFIG_CW
@@ -4285,7 +6263,7 @@ index 11eb9c7ec3ec68f8b9ea925b0737e290797de17d..a5ff32102508043aef7228915960317a
  	switch (command) {
  	case CW_RX_START:
  	case CW_RX_DTMF_START: case CW_RX_RTTY_START: case CW_RX_PSK_START:
-@@ -1947,12 +1997,13 @@ void radio_req_cw(uint8_t command, uint8_t wpm, uint16_t pitch)
+@@ -1947,12 +2000,13 @@ void radio_req_cw(uint8_t command, uint8_t wpm, uint16_t pitch)
  		view.cw.active = !view.cw.refused;
  		break;
  	case CW_CANCEL:
@@ -4302,10 +6280,10 @@ index 11eb9c7ec3ec68f8b9ea925b0737e290797de17d..a5ff32102508043aef7228915960317a
  	case CW_SEND_CALL:
 diff --git a/tests/host/uiExplorerTest.c b/tests/host/uiExplorerTest.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..14d4d113758da03ca1825d2bfcf34c01c7e5155e
+index 0000000000000000000000000000000000000000..cbdfde6b048314a379ac1b5d680edee60a3a2f98
 --- /dev/null
 +++ b/tests/host/uiExplorerTest.c
-@@ -0,0 +1,485 @@
+@@ -0,0 +1,734 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Copyright (c) 2026 Tyrell
 +// Band waterfall, Night watch and Spirit box through the UI simulator. With a directory as argument it also saves the
@@ -4330,6 +6308,59 @@ index 0000000000000000000000000000000000000000..14d4d113758da03ca1825d2bfcf34c01
 +bool position_gps(position_gps_t *fix, uint32_t now_ms) { (void)fix; (void)now_ms; return false; }
 +
 +extern uint8_t sim_hunt_sound;
++
++#include "radio/smartscan.h"
++#include "satellite/globe.h"
++#include "satellite/orbit.h"
++#include "ui/ui_svc.h"
++#include "ui/ui_app.h"
++
++// Ten satellites as the store would hold them, on 2026-12-27 at 12:00 UTC
++static const struct { uint32_t id; const char *name; double incl, node, mean, motion; } sats[] = {
++	{ 25544, "ISS", 51.64, 100, 250, 15.5 }, { 27607, "SO-50", 64.55, 200, 40, 14.8 }, { 43017, "AO-91", 97.7, 320, 130, 14.85 },
++	{ 43678, "PO-101", 97.5, 20, 300, 14.95 }, { 61781, "AO-123", 97.4, 150, 80, 15.1 }, { 22825, "AO-27", 98.7, 260, 200, 14.3 },
++	{ 51085, "SONATE-2", 97.3, 60, 10, 15.3 }, { 40069, "METEOR-M2", 98.5, 80, 170, 14.2 }, { 28654, "NOAA 18", 98.9, 40, 330, 14.13 },
++	{ 43700, "QO-100", 0.02, 0, 121, 1.0027 } };
++static uint8_t sat_n, light = 100;
++static unsigned sat_asked;		// how often the globe did its work
++uint8_t ui_backlight(void) { return light; }
++static bool sat_clock;
++static int64_t sat_utc;
++static uint32_t sat_since, sat_tuned;
++#define SAT_NOON INT64_C(1798372800)
++static void sat_sum(char *l)
++{
++	unsigned s = 0;
++	for (unsigned i = 0; i < 68; ++i)
++		s += l[i] >= '0' && l[i] <= '9' ? (unsigned)(l[i] - '0') : l[i] == '-';
++	l[68] = (char)('0' + s % 10u);
++	l[69] = 0;
++}
++uint8_t ui_svc_satellite_count(void) { return sat_n; }
++bool ui_svc_satellite_utc(int64_t *utc) { ++sat_asked; *utc = sat_utc + (ui_st.now_ms - sat_since) / 1000; return sat_clock; }
++bool ui_svc_satellite_track(bool on, uint8_t i) { if (on) sat_tuned = sats[i].id; return true; }
++bool ui_svc_satellite_get(uint8_t i, satellite_record_t *r)
++{
++	char l[90];
++	uint16_t part;
++	int64_t epoch;
++	if (i >= sat_n)
++		return false;
++	memset(r, 0, sizeof *r);
++	r->catalog_id = sats[i].id;
++	strcpy(r->name, sats[i].name);
++	snprintf(l, sizeof l, "1 %05uU 98067A   26361.50000000  .00000100  00000-0  18000-3 0  9990", (unsigned)sats[i].id);
++	memcpy(r->line1, l, 69);
++	sat_sum(r->line1);
++	snprintf(l, sizeof l, "2 %05u %8.4f %8.4f 0005000  90.0000 %8.4f %11.8f400000", (unsigned)sats[i].id, sats[i].incl, sats[i].node,
++		sats[i].mean, sats[i].motion);
++	memcpy(r->line2, l, 69);
++	sat_sum(r->line2);
++	if (!satellite_tle_epoch(r->line1, &epoch, &part))
++		return false;
++	r->epoch = (uint32_t)epoch;
++	return true;
++}
 +static unsigned failures, checks;
 +static const char *shots;
 +#define CHECK(c) do { ++checks; if (!(c)) { fprintf(stderr, "line %u: %s\n", __LINE__, #c); ++failures; } } while (0)
@@ -4750,8 +6781,199 @@ index 0000000000000000000000000000000000000000..14d4d113758da03ca1825d2bfcf34c01
 +	run("ok back");
 +}
 +
++static void smart_test(const sim_geom_t *g)
++{
++	sim_reset(g, SIM_MAP_K);
++	smart_forget();
++	run("bcast extended-bands");
++	CHECK(open_tool("Smart scan"));
++	run("1 expect:screen=smart-scan wait:100");
++	for (unsigned n = 0; n < 3; ++n)
++		sweep_to(n, 161);
++	shot("smart_learning");
++	static const struct { uint32_t khz; unsigned times; } seen[] = { { 145600, 40 }, { 144800, 22 }, { 145500, 9 }, { 145675, 5 },
++		{ 145250, 2 }, { 144562, 1 }, { 145700, 1 } };
++	for (unsigned i = 0; i < 7; ++i)
++		for (unsigned k = 0; k < seen[i].times; ++k)
++			smart_heard(seen[i].khz * 1000u + (seen[i].khz == 144562 ? 500 : 0), ui_st.now_ms - i * 700000u);
++	smart_ignore(145700000);
++	for (unsigned n = 3; n < 12; ++n)
++		sweep_to(n, 161);
++	sweep_to(12, 90);
++	shot("smart_scan");
++	const uint32_t at = (145600000 - 144000000) / 12500;
++	radio_req_monitor_listen((uint16_t)at);		// the radio stopped on a signal
++	mon()->rssi_dbm = -62;
++	shot("smart_signal");
++	run("ok");
++	CHECK(mon()->manual_audio && mon()->hz == 145600000);
++	shot("smart_stay");
++	run("ok");
++	CHECK(!mon()->manual_audio && mon()->state == MC_LISTEN);
++	radio_req_monitor_listen((uint16_t)at);
++	run("wait:50 down");				// on to the next
++	CHECK(!mon()->manual_audio && !smart_ignored(145600000));
++	radio_req_monitor_listen((uint16_t)at);
++	run("wait:50 0 wait:50");
++	CHECK(!mon()->manual_audio && smart_ignored(145600000));
++	run("ok");
++	CHECK(mon()->state == MC_PAUSED);
++	run("ok");
++	CHECK(mon()->state == MC_LISTEN);
++	for (unsigned i = 0; i < 30; ++i)
++		run("down");
++	for (unsigned i = 0; i < 30; ++i)
++		run("up");
++	run("4 wait:50");
++	for (unsigned n = 0; n < 1600; ++n)
++		put(n % 761, n % 761 == 300 ? -70 : noise(), false);
++	run("ptt");
++	CHECK(sim_rec.tx_count == 0 && smart_table[0].hz);
++	run("0 wait:50 0 wait:50");
++	CHECK(!smart_table[0].hz);
++	run("1 back expect:screen=signal-tools");
++	CHECK(mon()->state == MC_OFF);
++}
++
++static unsigned colors_on_screen(void)
++{
++	color_t seen[64];
++	unsigned n = 0;
++	for (int y = 0; y < gfx_height(); ++y)
++		for (int x = 0; x < gfx_width(); ++x) {
++			color_t c = gfx_get_pixel(x, y);
++			unsigned i = 0;
++			while (i < n && seen[i] != c)
++				++i;
++			if (i == n && n < 64)
++				seen[n++] = c;
++		}
++	return n;
++}
++
++static void globe_test(const sim_geom_t *g)
++{
++	sim_reset(g, SIM_MAP_K);
++	sat_n = 0;
++	sat_tuned = 0;
++	sat_clock = false;
++	CHECK(open_tool("Live globe"));
++	run("expect:screen=live-globe wait:1500 up down ok 0 wait:300 ok");
++	CHECK(sat_tuned == 0);
++	shot("globe_empty");
++	run("back expect:screen=signal-tools");
++	sat_n = 10;
++	CHECK(open_tool("Live globe"));
++	run("wait:700");
++	shot("globe_no_time");
++	sat_clock = true;
++	sat_utc = SAT_NOON;
++	sat_since = ui_st.now_ms;
++	run(shots ? "wait:9000 expect:shows=ISS" : "wait:1500 expect:shows=ISS");
++	shot("globe");
++	light = 0;				// dark: it rests, and nothing is drawn
++	unsigned asked = sat_asked;
++	ui_app_status_t before, after;
++	ui_app_status(&before);
++	run("wait:60000");
++	ui_app_status(&after);
++	if (after.draws - before.draws > 61u) fprintf(stderr, "%u drawn in the dark\n", (unsigned)(after.draws - before.draws));
++	CHECK(sat_asked == asked && after.draws - before.draws <= 61u);	// the clock's second
++	CHECK(colors_on_screen() == 1);
++	light = 20;				// dimmed or lit: it goes on from now
++	run("wait:1500 expect:shows=ISS expect:shows=km");
++	CHECK(sat_asked > asked && colors_on_screen() > (shots ? 8u : 1u));
++	light = 100;
++	if (!shots) {		// a small display: draw once each way
++		run("ok wait:400 1 wait:400 1 down wait:400 0 wait:100 back back expect:screen=signal-tools");
++		sat_n = 0;
++		sat_clock = false;
++		return;
++	}
++	run("ok wait:6000");
++	shot("globe_follow");
++	run("down wait:14000");
++	shot("globe_second");
++	run("1 wait:9000");
++	shot("globe_fast");
++	for (unsigned i = 0; i < 8; ++i)
++		run("down wait:800");
++	run("wait:9000");
++	shot("globe_far");
++	run("1 ok up wait:16000");
++	shot("globe_back");
++	run("0 wait:300 expect:screen=satellite");
++	CHECK(sat_tuned != 0);
++	sat_tuned = 0;
++	run("back expect:screen=live-globe wait:600 back expect:screen=signal-tools");
++	CHECK(open_tool("Band waterfall"));	// the shared memory is its own again
++	run("wait:100 back");
++	sat_n = 0;
++	sat_clock = false;
++}
++
++static int turn(double deg) { return (int)lround(deg * 65536 / 360); }
++static void globe_math_test(void)
++{
++	static const struct { double lat, lon; bool land; const char *name; } places[] = { { 51, 10, true, "Germany" }, { 40, -40, false, "Atlantic" },
++		{ -25, 134, true, "Australia" }, { 0, -140, false, "Pacific" }, { 23, 10, true, "Sahara" }, { 60, 100, true, "Siberia" },
++		{ -10, -55, true, "Brazil" }, { 40, -100, true, "USA" }, { -30, 80, false, "Indian Ocean" }, { 35, 18, false, "Mediterranean" },
++		{ 75, -40, true, "Greenland" }, { -85, 0, true, "Antarctica" }, { 88, 0, false, "North Pole" }, { 20, 78, true, "India" },
++		{ 43, 34, false, "Black Sea" }, { 36.5, 138, true, "Japan" }, { 0, 179.9, false, "date line" }, { 0, -179.9, false, "date line" } };
++	for (unsigned i = 0; i < sizeof places / sizeof *places; ++i) {
++		int16_t u[3];
++		globe_up(u, turn(places[i].lat), (unsigned)turn(places[i].lon));
++		const int e[3] = { u[0], u[1], u[2] };
++		if ((globe_land(e) >= 118) != places[i].land) fprintf(stderr, "%s: %u\n", places[i].name, globe_land(e));
++		CHECK((globe_land(e) >= 118) == places[i].land);
++	}
++	for (int a = 0; a < 65536; a += 97) {
++		CHECK(fabs(globe_sin((unsigned)a) - 16384 * sin(a * 2 * M_PI / 65536)) < 12);
++		int back = (int16_t)(globe_atan2(globe_sin((unsigned)a), globe_cos((unsigned)a)) - (unsigned)a);
++		CHECK(back > -60 && back < 60);
++	}
++	for (uint64_t v = 1; v < 4000000000u; v = v * 3 / 2 + 1)
++		CHECK(globe_root((uint32_t)v) == (uint32_t)floor(sqrt((double)v)));
++	// The sun: noon at Greenwich near the solstices and the equinox, midnight, and evening in the west
++	static const struct { int64_t utc; double lat, lon; } sun[] = { { 1782043200, 23.4, 0.5 }, { SAT_NOON, -23.3, 0.2 },
++		{ 1774008000, 0, 1.9 }, { SAT_NOON + 43200, -23.3, 180.3 }, { SAT_NOON + 21600, -23.3, -89.7 } };
++	for (unsigned i = 0; i < 5; ++i) {
++		int16_t s[3], u[3];
++		globe_sun(s, sun[i].utc);
++		globe_up(u, turn(sun[i].lat), (unsigned)turn(sun[i].lon));
++		double dot = (s[0] * u[0] + s[1] * u[1] + s[2] * u[2]) / sqrt((double)(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]) *
++			(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]));
++		if (dot < cos(1.5 * M_PI / 180)) fprintf(stderr, "sun %u: %f degrees off\n", i, acos(dot) * 180 / M_PI);
++		CHECK(dot > cos(1.5 * M_PI / 180));
++	}
++	// Above the horizon here means what the Satellite screen's own calculation says, but for a degree at the edge
++	unsigned up_n = 0, wrong = 0;
++	sat_n = 10;
++	for (uint8_t i = 0; i < 10; ++i) {
++		satellite_record_t r;
++		satellite_orbit_t o;
++		CHECK(ui_svc_satellite_get(i, &r) && satellite_orbit_init(&o, &r));
++		for (int64_t t = SAT_NOON; t < SAT_NOON + 43200; t += 60) {
++			satellite_orbit_state_t st;
++			satellite_observation_t ob;
++			int16_t p[3], here[3], h[3];
++			CHECK(satellite_orbit_at(&o, t, &st) && satellite_orbit_observe(&o, t, 515000000, 0, 300, &ob));
++			globe_place(p, st.position_m);
++			globe_up(here, turn(51.5), (unsigned)turn(0));
++			globe_turn(h, here, satellite_orbit_sidereal(t) >> 16);
++			bool sees = globe_sees(h, p);
++			up_n += sees;
++			wrong += sees ? ob.elevation_tenths_deg < -10 : ob.elevation_tenths_deg > 10;
++		}
++	}
++	if (wrong) fprintf(stderr, "%u of %u wrong\n", wrong, up_n);
++	CHECK(up_n > 200 && !wrong);
++	sat_n = 0;
++}
++
 +int main(int argc, char **argv)
 +{
++	globe_math_test();
 +	shots = argc > 1 ? argv[1] : NULL;
 +	const sim_geom_t *dm32 = sim_geom_find("240x320i10x5");
 +	waterfall_test(dm32);
@@ -4760,6 +6982,9 @@ index 0000000000000000000000000000000000000000..14d4d113758da03ca1825d2bfcf34c01
 +	hunter_test(dm32);
 +	daisy_test(dm32);
 +	pictures_test(dm32);
++	smart_test(dm32);
++	globe_test(dm32);
++	CHECK(colors_on_screen() > 1);
 +	const char *dir = shots;
 +	shots = NULL;	// the small display classes: only that nothing breaks
 +	for (int i = 0; i < sim_geom_count; ++i) {
@@ -4769,6 +6994,8 @@ index 0000000000000000000000000000000000000000..14d4d113758da03ca1825d2bfcf34c01
 +		hunter_test(&sim_geoms[i]);
 +		daisy_test(&sim_geoms[i]);
 +		pictures_test(&sim_geoms[i]);
++		smart_test(&sim_geoms[i]);
++		globe_test(&sim_geoms[i]);
 +	}
 +	if (dir) {
 +		shots = dir;

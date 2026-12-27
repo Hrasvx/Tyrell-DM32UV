@@ -1,11 +1,11 @@
 # Explorer tools
 
-Six tools under Tools > Signal tools (`--signal-tools` build). All but Daisy and Waterfall pictures are receive only:
+Eight tools under Tools > Signal tools (`--signal-tools` build). All but Daisy and Waterfall pictures are receive only:
 while one runs, the monitor session blocks PTT and every other transmitter; Back stops it and restores the channel. An
-earlier build with the first four ran on a DM-32UV. Daisy, Waterfall pictures and the current Spirit box have been tested
-on the host simulator only: nothing here has been transmitted by a radio yet.
+earlier build with the first four ran on a DM-32UV. Daisy, Waterfall pictures, Smart scan, Live globe and the current
+Spirit box have been tested on the host simulator only: nothing here has been transmitted by a radio yet.
 
-Band keys, in Band waterfall and Night watch:
+Band keys, in Band waterfall, Night watch and Smart scan:
 
 | Key | Band | MHz |
 | --- | --- | --- |
@@ -45,6 +45,21 @@ Band keys, in Band waterfall and Night watch:
   second of listening; OK, Back or PTT stops. * plays it on the speaker only (on any idle channel), Up / Down choose the first line (7 s) or the
   whole chorus (29 s). It refuses outside 144-146 and 430-440 MHz, on a busy frequency, while scanning, and when the radio
   name is not a callsign in capitals. Whether music is allowed on amateur bands depends on the country: check first.
+- **Smart scan**: scans one band (keys 1-9 as above) and learns which frequencies are used where you are: up to 24 of
+  them, with how often each was heard (`core/radio/smartscan.c`). Every fifth measurement goes to a learned one, busy ones
+  more often; the others go through the band in order, so new ones are still found. It stops on a signal, stays 2.5 s
+  after it ends for the answer, then goes on. OK on a signal stays there, OK again goes on, Up / Down go on at once, 0
+  never stops there again. While scanning OK pauses, Up / Down move the list, 0 twice forgets everything. A signal that
+  never ends is left after a minute. Digital calls are heard as a buzz. What it learned is kept with the settings (a page
+  of its own in their log, which other firmware skips) and saved on leaving and every ten minutes.
+- **Live globe**: the Earth as the sun lights it now and the satellites of the TLE store (up to 20) where they are now,
+  each with the way it came (`core/satellite/globe.c`, `core/ui/globe_ui.inc`). Up / Down choose one, OK follows it or
+  lets the Earth turn, 1 runs time 60 times faster, 0 opens it in the Satellite screen and tunes the radio to it. The
+  circle is where it is above the horizon; it and the marker turn green when that includes you. The marker is the GPS
+  position, or Greenwich without one. Needs the time from GPS and orbit data no older than the store
+  accepts; without the time the Earth turns alone. Outlines are drawn by hand (`tools/make_earth.py`), so small islands
+  are missing. Very far satellites are drawn closer than they are.
+  While the backlight is off it rests, to save the battery. The satellites come from the flasher's Satellite TLE Update.
 
 One receiver visits the frequencies one after another (at least about 40 ms each), so short transmissions are missed, most
 of all on the wide bands.

@@ -5,8 +5,8 @@ DM-32UV, changed in December 2026. All the radio's modes are the work of that pr
 [RadioFoundry](https://github.com/RadioFoundry/RadioFoundry) and of [Open25-DM32](https://github.com/tylerwatt12/Open25-DM32);
 their README follows below. Same license: [GPL-3.0](LICENSE).
 
-Added here, under Tools > Signal tools: **Band waterfall, Night watch, Spirit box, Signal hunter, Daisy** and
-**Waterfall pictures**, and a start screen of its own. What they do and what has been tested:
+Added here, under Tools > Signal tools: **Band waterfall, Night watch, Spirit box, Signal hunter, Daisy,
+Waterfall pictures, Smart scan** and **Live globe**, and a start screen of its own. What they do and what has been tested:
 [docs/explorer-tools.md](docs/explorer-tools.md).
 
 Build: `python3 tools/build_current.py --signal-tools`
