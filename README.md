@@ -1,19 +1,57 @@
-# Tyrell-DM32UV
+<p align="center"><img src="docs/img/banner.png" alt="Tyrell: firmware with waterfalls, a live globe and signal hunting for the Baofeng DM-32UV"></p>
 
-A modified version of [donttellmeimcute/DM32-nxdn-p25](https://github.com/donttellmeimcute/DM32-nxdn-p25) for the Baofeng
-DM-32UV, changed in December 2026. All the radio's modes are the work of that project, of
-[RadioFoundry](https://github.com/RadioFoundry/RadioFoundry) and of [Open25-DM32](https://github.com/tylerwatt12/Open25-DM32);
-their README follows below. Same license: [GPL-3.0](LICENSE).
+<h1 align="center">Tyrell for the DM-32UV</h1>
 
-Added here, under Tools > Signal tools: **Band waterfall, Night watch, Spirit box, Signal hunter, Daisy,
-Waterfall pictures, Smart scan** and **Live globe**, and a start screen of its own. What they do and what has been tested:
-[docs/explorer-tools.md](docs/explorer-tools.md).
+<p align="center">
+<a href="docs/explorer-tools.md"><b>What the tools do</b></a> &nbsp;·&nbsp;
+<a href="#build-it"><b>Build it</b></a> &nbsp;·&nbsp;
+<a href="#credits"><b>Credits</b></a> &nbsp;·&nbsp;
+<a href="LICENSE"><b>GPL-3.0</b></a>
+</p>
 
-Build: `python3 tools/build_current.py --signal-tools`
+Tyrell adds eight tools and its own start screen to
+[donttellmeimcute/DM32-nxdn-p25](https://github.com/donttellmeimcute/DM32-nxdn-p25), a firmware for the Baofeng DM-32UV with
+FM, DMR, P25, NXDN and more. They are on the radio under **Tools > Signal tools**.
 
-Experimental, at your own risk. Back up the radio first, and transmit only where your license allows it.
+<table>
+<tr>
+<td align="center" valign="top" width="25%"><img src="docs/img/band-waterfall.png" width="200" alt="Band waterfall on the radio's screen"><br><b>Band waterfall</b><br>A whole band on screen. Move the marker to a signal and listen to it.</td>
+<td align="center" valign="top" width="25%"><img src="docs/img/live-globe.png" width="200" alt="Live globe on the radio's screen"><br><b>Live globe</b><br>Satellites where they are right now, and how long until one reaches you.</td>
+<td align="center" valign="top" width="25%"><img src="docs/img/signal-hunter.png" width="200" alt="Signal hunter on the radio's screen"><br><b>Signal hunter</b><br>Warmer or colder: walk toward a transmitter by meter and beeps.</td>
+<td align="center" valign="top" width="25%"><img src="docs/img/smart-scan.png" width="200" alt="Smart scan on the radio's screen"><br><b>Smart scan</b><br>Learns which frequencies are busy around you and visits them more often.</td>
+</tr>
+<tr>
+<td align="center" valign="top" width="25%"><img src="docs/img/night-watch.png" width="200" alt="Night watch on the radio's screen"><br><b>Night watch</b><br>Leave it on, then see what was heard, when and how strong.</td>
+<td align="center" valign="top" width="25%"><img src="docs/img/spirit-box.png" width="200" alt="Spirit box on the radio's screen"><br><b>Spirit box</b><br>Sweeps broadcast FM in quick hops. For fun.</td>
+<td align="center" valign="top" width="25%"><img src="docs/img/waterfall-pictures.png" width="200" alt="Waterfall pictures on the radio's screen"><br><b>Waterfall pictures</b><br>Draws a picture on the waterfall of whoever is listening.</td>
+<td align="center" valign="top" width="25%"><img src="docs/img/daisy.png" width="200" alt="Daisy on the radio's screen"><br><b>Daisy</b><br>Sends "Daisy Bell" as tones, then your callsign in Morse.</td>
+</tr>
+</table>
+
+The pictures come from the PC simulator, which draws the same screens as the radio.
+
+> [!WARNING]
+> Experimental, at your own risk. Back up the radio first, and transmit only where your license allows it.
+> Several tools have only been tested in the simulator: [see which](docs/explorer-tools.md).
+
+## Build it
+
+```sh
+python3 tools/build_current.py --signal-tools
+```
+
+What you need first is in [docs/build.md](docs/build.md). There is no ready-made file to download here.
+
+## Credits
+
+All the radio's modes are the work of [DM32-nxdn-p25](https://github.com/donttellmeimcute/DM32-nxdn-p25),
+[RadioFoundry](https://github.com/RadioFoundry/RadioFoundry) and [Open25-DM32](https://github.com/tylerwatt12/Open25-DM32).
+Tyrell is a modified version of the first, changed in December 2026, under the same license: [GPL-3.0](LICENSE).
 
 ---
+
+<details>
+<summary><b>The original project's README (Spanish)</b></summary>
 
 # DM32-nxdn-p25 — NXDN-P25-DM32 multimodo para el Baofeng DM-32UV
 
@@ -659,3 +697,5 @@ Usa `--extension NOMBRE` para probar funciones adicionales. Dentro de cada grupo
 La opción `--extension saver` amplía los intervalos de ahorro de batería en FM. No cambia el valor guardado. Las funciones adicionales requieren espacio en flash y RAM. Si una combinación excede la capacidad, la compilación falla sin retirar otros modos automáticamente. Las pruebas de estos extras son de simulación y faltan pruebas en el equipo.
 
 Gracias a jeffgus, na7q, Arielfoever y ea1nk por sus contribuciones.
+
+</details>
