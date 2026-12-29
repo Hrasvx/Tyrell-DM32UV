@@ -5,6 +5,7 @@
 <p align="center">
 <a href="https://hrasvx.github.io/Tyrell-DM32UV/"><b>Tyrell SDR</b></a> &nbsp;·&nbsp;
 <a href="docs/explorer-tools.md"><b>What the tools do</b></a> &nbsp;·&nbsp;
+<a href="https://github.com/Hrasvx/Tyrell-DM32UV/releases/latest"><b>Download</b></a> &nbsp;·&nbsp;
 <a href="#build-it"><b>Build it</b></a> &nbsp;·&nbsp;
 <a href="#credits"><b>Credits</b></a> &nbsp;·&nbsp;
 <a href="LICENSE"><b>GPL-3.0</b></a>
@@ -42,8 +43,13 @@ The pictures come from the PC simulator, which draws the same screens as the rad
 <a href="https://hrasvx.github.io/Tyrell-DM32UV/"><img src="docs/img/tyrell-sdr.png" alt="Tyrell SDR in the browser: a band waterfall, the sound of the tuned frequency and the list of heard signals"></a>
 
 It sweeps a band over the programming cable and draws the waterfall. Click a signal to hear it, drag to zoom, record to a
-.wav file. The radio needs firmware built from this repository. It is not a wideband SDR: the radio measures one frequency
+.wav file. The radio needs the firmware below. It is not a wideband SDR: the radio measures one frequency
 after another, about 30 a second, so short signals can be missed. It never transmits. [More about it](docs/tyrell-sdr.md)
+
+## Install it
+
+Download the .bin from the [latest release](https://github.com/Hrasvx/Tyrell-DM32UV/releases/latest) and follow
+[the install guide](docs/install-tyrell.md). Make the backup it asks for.
 
 ## Build it
 
@@ -51,7 +57,7 @@ after another, about 30 a second, so short signals can be missed. It never trans
 python3 tools/build_current.py --signal-tools
 ```
 
-What you need first is in [docs/build.md](docs/build.md). There is no ready-made file to download here.
+What you need first is in [docs/build.md](docs/build.md).
 
 ## Credits
 

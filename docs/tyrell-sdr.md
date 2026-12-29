@@ -6,7 +6,7 @@ A web page that uses the DM-32UV as a receiver over its programming cable:
 
 ## Connect
 
-1. Install firmware built from this repository ([how to build](build.md)). Other firmware has no such command.
+1. Install the [Tyrell firmware](install-tyrell.md). Other firmware has no such command.
 2. Turn the radio on, on an FM channel, with no tool open and no scan. Plug in the programming cable and close the CPS.
 3. Press **Connect the radio** and choose the cable.
 
