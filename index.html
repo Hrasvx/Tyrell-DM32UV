@@ -1,0 +1,509 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Tyrell SDR</title>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later. Copyright (c) 2026 Tyrell. Uses the RadioFoundry debug link (MIT). Receive only. -->
+<meta name="description" content="Use a Baofeng DM-32UV with Tyrell firmware as a receiver on the PC: band waterfall, sound and recording over the programming cable."><meta name="theme-color" content="#0a0f15">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%230d2233'/><path d='M4 22h6l3-6 4-10 4 13 3 3h4' fill='none' stroke='%235cc8ff' stroke-width='2.6' stroke-linejoin='round' stroke-linecap='round'/></svg>">
+<style>
+:root{color-scheme:dark;--bg:#0a0f15;--panel:#0e151d;--raise:#17212c;--line:#1d2833;--dim:#93a1b0;--text:#e6ecf2;--hot:#5cc8ff}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;height:100vh;height:100dvh;display:flex;flex-direction:column;background:var(--bg);color:var(--text);font:15px/1.45 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;overflow:hidden}
+button,select,input{font:inherit;color:inherit}
+button,input[type=text]{background:var(--raise);border:1px solid transparent;border-radius:8px;padding:7px 14px;min-height:38px}
+input[type=text]{background:var(--bg);border-color:var(--line);width:104px;font-variant-numeric:tabular-nums}input::placeholder{color:#7d8a98}
+button{cursor:pointer;white-space:nowrap;transition:background-color .12s}button:hover:not(:disabled){background:#202d3a}button:active:not(:disabled){background:#121b24}button:disabled{color:#5f6c79;cursor:default}
+:focus-visible{outline:2px solid var(--hot);outline-offset:2px}
+button.main{background:var(--hot);color:#04202f;font-weight:600}button.main:hover:not(:disabled){background:#86d7ff}button.main:active:not(:disabled){background:#43b4ee}button.main:disabled{background:var(--raise);color:#5f6c79}
+#record.on{background:#5b1f24;color:#ffc9c4}
+header{display:flex;align-items:center;gap:14px 28px;padding:12px 18px;background:var(--panel);border-bottom:1px solid var(--line)}
+h1{font-size:17px;font-weight:600;margin:0;white-space:nowrap}
+#freq{font-size:36px;font-weight:600;font-variant-numeric:tabular-nums;line-height:1;white-space:nowrap}#freq small{font-size:15px;font-weight:400;color:var(--dim)}
+#signal{display:flex;align-items:center;gap:12px}#meter{width:170px;height:6px;border-radius:3px;background:var(--raise);overflow:hidden}#meter i{display:block;height:100%;width:0;border-radius:3px;background:linear-gradient(90deg,#2a7fc4,#4fd0e0 55%,#f3d35b);background-size:170px 100%}
+#level{font-variant-numeric:tabular-nums;color:var(--dim);min-width:74px}
+#say{color:var(--dim);flex:1;text-align:right;min-width:0}#say.bad{color:#ff9d92}
+nav{display:flex;align-items:center;gap:8px;padding:9px 18px;border-bottom:1px solid var(--line)}
+#bands{display:flex;gap:2px;flex:1;min-width:0;overflow-x:auto;scrollbar-width:none;padding:2px}#bands button{background:none;padding:6px 9px;min-height:34px;color:var(--dim)}#bands button:hover{background:var(--raise);color:var(--text)}#bands button[aria-pressed=true]{background:#133349;color:#a9e1ff}
+#work{flex:1;min-height:0;display:flex}
+#left{flex:1;min-width:0;display:flex;flex-direction:column}
+.view{position:relative;min-height:0;flex:1}.view canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+#band{cursor:crosshair;touch-action:none}
+#sound{flex:0 0 26%;border-top:1px solid var(--line)}
+#sound span,#tip{position:absolute;font-size:13px;color:var(--text);background:#0a0f15e0;border-radius:6px;padding:2px 9px;pointer-events:none}#sound span{left:10px;top:8px}#sound span:empty{display:none}
+#tip{font-variant-numeric:tabular-nums;white-space:nowrap}
+aside{width:232px;background:var(--panel);border-left:1px solid var(--line);display:flex;flex-direction:column}aside h2{font-size:15px;font-weight:600;margin:0;padding:12px 18px 6px}
+#heard{flex:1;overflow:auto;margin:0;padding:0 8px 8px;list-style:none;scrollbar-color:#2a3744 transparent}#heard button{display:grid;grid-template-columns:1fr auto;width:100%;background:none;text-align:left;padding:7px 10px;font-variant-numeric:tabular-nums}#heard button:hover{background:var(--raise)}
+#heard small{color:var(--dim)}#heard small:last-child{grid-column:1/3}#heard .none{color:var(--dim);margin:4px 10px;font-size:14px}
+footer{display:flex;align-items:center;gap:10px 24px;flex-wrap:wrap;padding:9px 18px;background:var(--panel);border-top:1px solid var(--line)}
+label{display:inline-flex;align-items:center;gap:9px;cursor:pointer}input[type=range]{width:120px;accent-color:var(--hot)}input[type=checkbox]{width:17px;height:17px;margin:0;accent-color:var(--hot)}
+footer a{margin-left:auto}a{color:#8fd6ff;text-underline-offset:3px}
+#welcome{position:absolute;inset:0;z-index:2;display:grid;align-content:center;justify-items:start;gap:16px;padding:24px max(24px,9%);background:var(--bg);overflow:auto}
+#welcome canvas{position:absolute;inset:0;width:100%;height:100%;z-index:-1;-webkit-mask:linear-gradient(90deg,#0000 54%,#000b 84%);mask:linear-gradient(90deg,#0000 54%,#000b 84%)}
+#welcome h2{font-size:32px;line-height:1.15;font-weight:600;letter-spacing:-.01em;margin:0;max-width:17em;text-wrap:balance}#welcome p{margin:0;max-width:35em;color:#b4c0cc;font-size:16px}#welcome .do{display:flex;flex-wrap:wrap;gap:10px;margin:6px 0}#welcome .do button{padding:10px 20px}
+body.idle nav,body.idle footer label,body.idle #record,body.idle aside,body.idle #sound,body.idle #freq,body.idle #signal,body.idle #connect{display:none}
+@media(max-width:1100px){aside{width:190px}#meter{width:100px}}
+@media(max-width:820px){aside{display:none}header,nav{flex-wrap:wrap}header{gap:10px 16px}#freq{font-size:28px}#say{flex-basis:100%;text-align:left}#bands{flex-basis:100%}#welcome h2{font-size:26px}}
+@media(prefers-reduced-motion:reduce){button{transition:none}}
+</style></head><body class="idle">
+<header><h1>Tyrell SDR</h1><div id="freq">---.---- <small>MHz</small></div><div id="signal"><div id="meter"><i></i></div><span id="level"></span></div><span id="say" role="status"></span><button id="connect">Disconnect</button></header>
+<nav aria-label="Tuning"><div id="bands"></div><input id="go" type="text" inputmode="decimal" placeholder="145.500" aria-label="Frequency in MHz"><button id="tune">Go to MHz</button>
+<button id="whole" disabled>Whole band</button><button id="sweep" disabled>Back to sweep</button></nav>
+<div id="work"><div id="left"><div class="view"><canvas id="band"></canvas><div id="tip" hidden></div>
+<section id="welcome"><canvas id="still" aria-hidden="true"></canvas><h2>Your DM-32UV as a receiver on the PC</h2>
+<p>See a whole band as a waterfall, click a signal to hear it, and record it. It works over the normal programming cable and never transmits.</p>
+<div class="do"><button id="open" class="main">Connect the radio</button><button id="demo">Try without a radio</button></div>
+<p id="need">The radio needs the <a href="https://github.com/Hrasvx/Tyrell-DM32UV">Tyrell firmware</a>. Turn it on with no tool open, plug in the cable and close the Baofeng software.</p></section></div>
+<div class="view" id="sound"><canvas id="audio"></canvas><span id="soundsay">Sound: click a frequency to listen</span></div></div>
+<aside><h2>Heard</h2><ul id="heard"><li class="none">Frequencies with a signal show up here.</li></ul></aside></div>
+<footer><label>Volume <input id="volume" type="range" min="0" max="100" value="45"></label><label><input id="quiet" type="checkbox" checked> Mute when there is no signal</label>
+<label><input id="speaker" type="checkbox"> Also on the radio's speaker</label><button id="record" disabled>Record</button><a href="https://github.com/Hrasvx/Tyrell-DM32UV">Source and help on GitHub</a></footer>
+<script>
+"use strict";
+// ---- The cable: A5 5A, command, sequence, length, data, CRC-16/CCITT-FALSE (docs/spec/debuglink.md) ----
+const CMD = 0x27, OP = { START: 1, LISTEN: 2, SWEEP: 3, STOP: 4, READ: 5 }, ST_BUSY = 3;
+const FLAG = { ON: 1, RUNS: 2, LISTENS: 4, AM: 8, BCAST: 16 }, BLOCK = 128, RATE = 8000;
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const CRC = Uint16Array.from({ length: 256 }, (_, i) => { let c = i << 8; for (let k = 0; k < 8; k++) c = c & 0x8000 ? c << 1 ^ 0x1021 : c << 1; return c; });
+function crc16(d, from = 0, to = d.length) { let c = 0xFFFF; for (let i = from; i < to; i++) c = (c << 8 ^ CRC[c >> 8 ^ d[i]]) & 0xFFFF; return c; }
+function frame(cmd, seq, data) {
+	const f = Uint8Array.of(0xA5, 0x5A, cmd, seq, data.length & 255, data.length >> 8, ...data, 0, 0), c = crc16(f, 2, f.length - 2);
+	f[f.length - 2] = c & 255; f[f.length - 1] = c >> 8;
+	return f;
+}
+function findFrame(buf, n, cmd, seq) {
+	for (let i = 0; i + 8 <= n; i++) {
+		if (buf[i] !== 0xA5 || buf[i + 1] !== 0x5A) continue;
+		const len = buf[i + 4] | buf[i + 5] << 8, end = i + 6 + len;
+		if (end + 2 > n || (buf[end] | buf[end + 1] << 8) !== crc16(buf, i + 2, end)) continue;
+		if (buf[i + 3] === seq && (buf[i + 2] === (cmd | 0x80) || buf[i + 2] === 0xFF)) return buf.slice(i + 6, end);
+	}
+	return null;
+}
+class RadioLink {
+	constructor(port) { this.port = port; this.buf = new Uint8Array(8192); this.n = 0; this.seq = 0x40; }
+	async open() { await this.port.open({ baudRate: 115200, bufferSize: 65536 }); this.pump = this.read(); }
+	async read() {
+		while (this.port.readable && !this.done) {
+			this.reader = this.port.readable.getReader();
+			try {
+				for (;;) {
+					const { value, done } = await this.reader.read();
+					if (done) break;
+					if (this.n + value.length > this.buf.length) this.n = 0;
+					this.buf.set(value.subarray(0, this.buf.length), this.n); this.n += Math.min(value.length, this.buf.length);
+					this.wake?.();
+				}
+			} catch { if (!this.port.readable) break; } finally { this.reader.releaseLock(); }
+		}
+		this.gone = true; this.wake?.();
+	}
+	// Status and data; null when no answer came
+	async ask(data, ms = 700, cmd = CMD) {
+		const seq = this.seq = this.seq + 1 & 255;
+		this.n = 0;
+		const w = this.port.writable?.getWriter();
+		if (!w) { this.gone = true; return null; }
+		try { await w.write(frame(cmd, seq, data)); } catch { return null; } finally { w.releaseLock(); }
+		for (const until = performance.now() + ms; !this.gone && performance.now() < until;) {
+			const r = findFrame(this.buf, this.n, cmd, seq);
+			if (r) return r;
+			let timer;
+			await new Promise((ok) => { this.wake = ok; timer = setTimeout(ok, until - performance.now()); });
+			clearTimeout(timer);
+		}
+		return null;
+	}
+	async close() {
+		this.done = true;
+		try { await this.reader?.cancel(); } catch { /* gone */ }
+		await Promise.race([this.pump, wait(1500)]);
+		try { await this.port.close(); } catch { /* gone */ }
+	}
+}
+function request(op, ...args) {	// [value, bytes]...
+	const out = [op];
+	for (const [v, n] of args) for (let i = 0; i < n; i++) out.push(v >>> 8 * i & 255);
+	return Uint8Array.from(out);
+}
+function parseRead(d) {
+	const v = new DataView(d.buffer, d.byteOffset, d.length), r = { flags: d[1], hz: v.getUint32(2, true), first: v.getUint32(6, true),
+		step: v.getUint32(10, true), dbm: v.getInt16(14, true), seq: v.getUint32(16, true), levels: [], blocks: [] };
+	let at = 21;
+	for (let i = 0; i < d[20]; i++, at += 3) r.levels.push({ at: v.getUint16(at, true) & 0x7FFF, open: !!(d[at + 1] & 0x80), dbm: v.getInt8(at + 2) });
+	for (let n = d[at++]; n > 0; n--, at += 68) r.blocks.push(d.subarray(at, at + 68));
+	return r;
+}
+const STEPS = [7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157,
+	173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066,
+	2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818,
+	18500, 20350, 22385, 24623, 27086, 29794, 32767];
+function decode(b) {	// one block: IMA ADPCM, low nibble first
+	const out = new Float32Array(BLOCK);
+	let p = (b[0] | b[1] << 8) << 16 >> 16, k = Math.min(b[2], 88);
+	for (let i = 0; i < BLOCK; i++) {
+		const c = b[4 + (i >> 1)] >> (i & 1 ? 4 : 0) & 15, s = STEPS[k];
+		const d = (s >> 3) + (c & 4 ? s : 0) + (c & 2 ? s >> 1 : 0) + (c & 1 ? s >> 2 : 0);
+		p = Math.max(-32768, Math.min(32767, c & 8 ? p - d : p + d));
+		k = Math.max(0, Math.min(88, k + ((c & 7) < 4 ? -1 : (c & 7) * 2 - 6)));
+		out[i] = p / 32768;
+	}
+	return out;
+}
+function wav(chunks) {
+	const n = chunks.reduce((a, c) => a + c.length, 0), v = new DataView(new ArrayBuffer(44 + 2 * n));
+	const text = (at, s) => [...s].forEach((c, i) => v.setUint8(at + i, c.charCodeAt(0)));
+	text(0, "RIFF"); v.setUint32(4, 36 + 2 * n, true); text(8, "WAVEfmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+	v.setUint32(24, RATE, true); v.setUint32(28, 2 * RATE, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true); text(36, "data"); v.setUint32(40, 2 * n, true);
+	let at = 44;
+	for (const c of chunks) for (const x of c) { v.setInt16(at, Math.max(-1, Math.min(1, x)) * 32767, true); at += 2; }
+	return v.buffer;
+}
+// Magnitudes in dB of 256 samples, 0..4 kHz in 128 steps
+const HANN = Float32Array.from({ length: 256 }, (_, i) => 0.5 - 0.5 * Math.cos(2 * Math.PI * i / 256));
+function spectrum(x) {
+	const re = new Float32Array(256), im = new Float32Array(256);
+	for (let i = 0; i < 256; i++) { let j = 0; for (let b = 0; b < 8; b++) j |= (i >> b & 1) << 7 - b; re[j] = x[i] * HANN[i]; }
+	for (let n = 2; n <= 256; n *= 2) for (let k = 0; k < n / 2; k++) {
+		const c = Math.cos(2 * Math.PI * k / n), s = -Math.sin(2 * Math.PI * k / n);
+		for (let i = k; i < 256; i += n) { const j = i + n / 2, a = re[j] * c - im[j] * s, b = re[j] * s + im[j] * c; re[j] = re[i] - a; im[j] = im[i] - b; re[i] += a; im[i] += b; }
+	}
+	return Float32Array.from({ length: 128 }, (_, i) => 10 * Math.log10(re[i] ** 2 + im[i] ** 2 + 1e-9));
+}
+
+// ---- Bands: the radio measures at most 1024 frequencies in one ----
+const BANDS = [["2 m", 144, 146, 12.5], ["70 cm repeaters", 438, 440, 12.5], ["70 cm all", 430, 440, 12.5], ["Airband", 118, 137, 25],
+	["PMR446", 446, 446.2, 6.25], ["Marine", 156, 162.025, 25], ["LPD433", 433.075, 434.775, 12.5], ["Balloons", 400, 406, 10],
+	["CB", 26.965, 27.405, 10], ["FM radio", 87.5, 108, 100]]
+	.map(([name, lo, hi, step]) => ({ name, lo: Math.round(lo * 1e6), hi: Math.round(hi * 1e6), step: step * 1000 }));
+const count = (b) => Math.floor((b.hi - b.lo) / b.step) + 1;
+const mhz = (hz, n = 4) => (hz / 1e6).toFixed(n);
+
+const $ = (id) => document.getElementById(id), S = { link: null, todo: [], band: null, home: BANDS[0], listen: null, since: 0, busy: 0 };
+const say = (t, bad) => { $("say").textContent = t; $("say").className = bad ? "bad" : ""; };
+
+// ---- Colors: quiet is nearly black blue, strong is yellow and white ----
+const COLORS = (() => {
+	const stops = [[0, 6, 10, 24], [.18, 8, 26, 66], [.4, 14, 82, 150], [.6, 40, 176, 200], [.78, 240, 214, 92], [.9, 244, 126, 50], [1, 255, 240, 226]], out = new Uint8Array(768);
+	for (let i = 0; i < 256; i++) {
+		const x = i / 255, k = stops.findIndex((s) => s[0] >= x), b = stops[k], a = stops[Math.max(0, k - 1)], t = b[0] === a[0] ? 0 : (x - a[0]) / (b[0] - a[0]);
+		for (let c = 0; c < 3; c++) out[3 * i + c] = a[c + 1] + (b[c + 1] - a[c + 1]) * t;
+	}
+	return out;
+})();
+function paint(image, i, x) { const c = 3 * Math.round(255 * Math.max(0, Math.min(1, x))); image.data[4 * i] = COLORS[c]; image.data[4 * i + 1] = COLORS[c + 1]; image.data[4 * i + 2] = COLORS[c + 2]; image.data[4 * i + 3] = 255; }
+// A picture whose rows move down: columns x rows, drawn stretched and smooth
+class Fall {
+	constructor(cols, rows) { this.c = document.createElement("canvas"); this.c.width = cols; this.c.height = rows; this.g = this.c.getContext("2d"); this.g.fillStyle = "#060a18"; this.g.fillRect(0, 0, cols, rows); this.row = this.g.createImageData(cols, 1); }
+	down() { this.g.drawImage(this.c, 0, 1); }
+	put() { this.g.putImageData(this.row, 0, 0); }
+}
+
+// ---- The band ----
+const ROWS = 240;
+function useBand(b, { keep = false } = {}) {
+	S.band = b; S.n = count(b); S.level = new Float32Array(S.n).fill(NaN); S.peak = new Float32Array(S.n).fill(NaN);
+	S.fall = new Fall(S.n, ROWS); S.last = -1; S.floor = -118; S.now = 0;
+	if (!keep) S.home = b;
+	$("whole").disabled = b === S.home;
+	S.dirty = true;
+}
+const shade = (dbm) => (dbm - S.floor + 4) / 62;
+function level(r) {
+	if (r.at >= S.n) return;
+	if (S.listen === null) {
+		if (r.at <= S.last) {	// around once: what is quiet here, and a new row
+			const seen = S.level.filter((x) => !Number.isNaN(x)).sort();
+			if (seen.length) S.floor += (Math.max(-128, seen[seen.length >> 1]) - S.floor) * .5;
+			S.fall.down();
+			const t = performance.now(); S.lap = t - S.lapAt; S.lapAt = t;
+		}
+		S.last = r.at; S.now = r.at;
+	}
+	S.level[r.at] = r.dbm;
+	S.peak[r.at] = Number.isNaN(S.peak[r.at]) ? r.dbm : Math.max(r.dbm, S.peak[r.at] - 2);
+	if (S.listen === null) { paint(S.fall.row, r.at, shade(r.dbm)); S.fall.put(); }
+	if (r.open && !(S.am && r.dbm < S.floor + 15)) heard(S.band.lo + r.at * S.band.step, r.dbm);
+	S.dirty = true;
+}
+const found = new Map();
+function heard(hz, dbm) {
+	const f = found.get(hz) ?? { hz, dbm };
+	f.dbm = dbm; f.at = Date.now(); found.set(hz, f); S.list = true;
+}
+function drawHeard() {
+	if (!found.size) return;
+	const ago = (t) => { const s = Math.round((Date.now() - t) / 1000); return s < 8 ? "now" : s < 90 ? `${s} s ago` : `${Math.round(s / 60)} min ago`; };
+	$("heard").replaceChildren(...[...found.values()].sort((a, b) => b.at - a.at).slice(0, 40).sort((a, b) => a.hz - b.hz).map((f) => {
+		const li = document.createElement("li"), b = document.createElement("button");
+		b.innerHTML = `<span>${mhz(f.hz)}</span><small>${f.dbm} dBm</small><small>${ago(f.at)}</small>`;
+		b.onclick = () => goTo(f.hz); li.append(b); return li;
+	}));
+}
+function fit(canvas) {
+	const d = devicePixelRatio || 1, w = Math.round(canvas.clientWidth * d), h = Math.round(canvas.clientHeight * d);
+	if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+	const g = canvas.getContext("2d"); g.setTransform(d, 0, 0, d, 0, 0); g.imageSmoothingEnabled = true; g.imageSmoothingQuality = "high";
+	return [g, canvas.clientWidth, canvas.clientHeight];
+}
+const topH = (h) => Math.round(h * .34), AXIS = 24, xOf = (at, w) => (at + .5) / S.n * w;
+function drawBand() {
+	const [g, w, h] = fit($("band"));
+	g.fillStyle = "#080c12"; g.fillRect(0, 0, w, h);
+	if (!S.band) return;
+	const top = topH(h), y = (dbm) => top - 4 - Math.max(0, Math.min(1, (dbm - S.floor + 10) / 80)) * (top - 14);
+	g.font = "12px system-ui"; g.lineWidth = 1; g.textAlign = "left";
+	for (let dbm = -120; dbm <= -40; dbm += 20) { g.strokeStyle = "#141c26"; g.beginPath(); g.moveTo(0, y(dbm) + .5); g.lineTo(w, y(dbm) + .5); g.stroke(); g.fillStyle = "#66727f"; if (y(dbm) > 14 && dbm > S.floor + 12) g.fillText(dbm, 6, y(dbm) - 4); }
+	const trace = (a, line, fill) => {
+		g.beginPath(); let first = null, lastX = 0;
+		for (let i = 0; i < S.n; i++) if (!Number.isNaN(a[i])) { const x = xOf(i, w); first === null ? (g.moveTo(x, y(a[i])), first = x) : g.lineTo(x, y(a[i])); lastX = x; }
+		if (first === null) return;
+		g.strokeStyle = line; g.lineWidth = 1.4; g.stroke();
+		if (fill) { g.lineTo(lastX, top); g.lineTo(first, top); g.fillStyle = fill; g.fill(); }
+	};
+	trace(S.peak, "#33475c"); trace(S.level, "#5cc8ff", "#1b5f8a55");
+	// Frequencies
+	const span = S.band.step * S.n, lo = S.band.lo - S.band.step / 2, want = span / Math.max(3, w / 110), unit = [1, 2, 2.5, 5, 10].map((k) => k * 10 ** Math.floor(Math.log10(want))).find((k) => k >= want);
+	g.fillStyle = "#0c121a"; g.fillRect(0, top, w, AXIS); g.fillStyle = "#a5b1be"; g.strokeStyle = "#33404e"; g.textAlign = "center";
+	for (let f = Math.ceil(lo / unit) * unit; f < lo + span; f += unit) { const x = (f - lo) / span * w; if (x > 24 && x < w - 24) { g.fillText(mhz(f, unit < 1e4 ? 4 : unit < 1e5 ? 3 : 2), x, top + 16); g.beginPath(); g.moveTo(x, top); g.lineTo(x, top + 4); g.stroke(); } }
+	const px = Math.max(3, Math.min(14, (S.lap || 4000) / 420));
+	g.save(); g.beginPath(); g.rect(0, top + AXIS, w, h); g.clip(); g.drawImage(S.fall.c, 0, 0, S.n, ROWS, 0, top + AXIS, w, ROWS * px); g.restore();
+	const mark = (at, color, all) => { const x = xOf(at, w); g.strokeStyle = color; g.beginPath(); g.moveTo(x, all ? 0 : top); g.lineTo(x, all ? h : top + AXIS); g.stroke(); };
+	if (S.listen !== null) mark(S.listen, "#ffffffb0", true); else if (S.link) mark(S.now, "#5cc8ff", false);
+	if (S.drag && S.drag.moved) { g.fillStyle = "#5cc8ff2a"; g.fillRect(Math.min(S.drag.x, S.drag.to), 0, Math.abs(S.drag.to - S.drag.x), h); }
+}
+
+// ---- Sound ----
+let ctx, gain, playAt = 0, tail = new Float32Array(BLOCK), record = null, openUntil = 0;
+const soundFall = new Fall(128, 400);
+function soundOn() {
+	if (ctx) { ctx.resume(); return; }
+	ctx = new AudioContext({ sampleRate: RATE });
+	const low = ctx.createBiquadFilter(), high = ctx.createBiquadFilter();
+	low.type = "highpass"; low.frequency.value = 270; high.type = "lowpass"; high.frequency.value = 3400;	// no tone squelch hum, no hiss above speech
+	gain = ctx.createGain(); low.connect(high).connect(gain).connect(ctx.destination); ctx.input = low; volume();
+}
+function volume() { if (gain) gain.gain.value = ($("volume").value / 100) ** 2 * 6; }
+function sound(blocks) {
+	if (!blocks.length) return;
+	const quiet = $("quiet").checked && Date.now() > openUntil, pcm = new Float32Array(blocks.length * BLOCK);
+	blocks.forEach((b, i) => {
+		const x = decode(b), two = new Float32Array(256); two.set(tail); two.set(x, BLOCK); tail = x;
+		spectrum(two).forEach((db, k) => paint(soundFall.row, k, (db + 28) / 66));
+		soundFall.down(); soundFall.put();
+		if (!quiet) pcm.set(x, i * BLOCK);
+	});
+	S.dirtySound = true;
+	if (record) record.push(pcm);
+	if (!ctx) return;
+	const t = ctx.currentTime;
+	if (playAt < t + .02) playAt = t + .25;		// ran dry: start again a little behind
+	if (playAt > t + .9) return;			// too far behind: skip
+	const b = ctx.createBuffer(1, pcm.length, RATE); b.copyToChannel(pcm, 0);
+	const s = ctx.createBufferSource(); s.buffer = b; s.connect(ctx.input); s.start(playAt); playAt += pcm.length / RATE;
+}
+function drawSound() {
+	const [g, w, h] = fit($("audio"));
+	g.drawImage(soundFall.c, 0, 0, 128, 400, 0, 0, w, Math.max(h, 400));
+	g.font = "12px system-ui"; g.textAlign = "center";
+	g.fillStyle = "#080c12d9"; g.fillRect(0, h - 22, w, 22); g.fillStyle = "#a5b1be";
+	for (const k of [1, 2, 3]) g.fillText(`${k} kHz`, k / 4 * w, h - 7);
+}
+function recording(on) {
+	if (on) { record = []; record.hz = tuned(); }
+	else if (record) {
+		if (record.length) {
+			const a = document.createElement("a"), d = new Date(), two = (x) => String(x).padStart(2, "0");
+			a.href = URL.createObjectURL(new Blob([wav(record)], { type: "audio/wav" }));
+			a.download = `${mhz(record.hz)} MHz ${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}-${two(d.getMinutes())}.wav`;
+			a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+		}
+		record = null;
+	}
+	$("record").textContent = record ? "Stop and save" : "Record"; $("record").classList.toggle("on", !!record);
+}
+
+// ---- What the user asks for goes out one at a time, between the reads ----
+const tuned = () => S.band.lo + S.listen * S.band.step;
+function order(kind, data) { S.todo = S.todo.filter((t) => t.kind !== kind && !(kind === "start")); S.todo.push({ kind, data, until: performance.now() + 2500 }); }
+const startRequest = (b) => request(OP.START, [b.lo, 4], [b.lo + (count(b) - 1) * b.step, 4], [b.step, 4]);
+function start(b, opt) {
+	recording(false); useBand(b, opt); S.listen = null; state();
+	[...$("bands").children].forEach((x, i) => x.setAttribute("aria-pressed", BANDS[i] === S.home));
+	if (S.link) order("start", startRequest(b));
+}
+function listen(at) {
+	if (!S.link || at < 0 || at >= S.n) return;
+	if (S.listen !== at) recording(false);
+	soundOn(); S.listen = at; openUntil = 0;
+	$("soundsay").textContent = ""; state();
+	order("tune", request(OP.LISTEN, [at, 2], [$("speaker").checked || S.band.lo === 87500000 ? 1 : 0, 1]));
+}
+function sweepOn() { if (S.listen === null) return; recording(false); S.listen = null; S.last = -1; state(); order("tune", request(OP.SWEEP)); }
+function goTo(hz) {
+	const at = Math.round((hz - S.band.lo) / S.band.step), near = Math.abs(S.band.lo + at * S.band.step - hz) < 100;
+	if (near && at >= 0 && at < S.n) return listen(at);
+	const b = BANDS.find((x) => x.lo <= hz && hz <= x.hi && (hz - x.lo) % x.step === 0);
+	start(b ?? { name: "", lo: hz - 40 * 12500, hi: hz + 40 * 12500, step: 12500 });
+	listen(b ? (hz - b.lo) / b.step : 40);
+}
+function state() {
+	$("sweep").disabled = S.listen === null; $("record").disabled = S.listen === null; S.dirty = true;
+	if (S.listen !== null) $("freq").firstChild.data = mhz(tuned()) + " ";
+	else $("soundsay").textContent = "Sound: click a frequency to listen";
+}
+async function run(port, demo) {
+	const link = new RadioLink(port);
+	$("open").disabled = $("demo").disabled = true;
+	try { await link.open(); } catch (e) {
+		say(e.name === "NetworkError" || e.name === "InvalidStateError" ? "The cable is in use by another program or page. Close it and try again." : `Could not open the cable: ${e.message}`, true);
+		$("open").disabled = $("demo").disabled = false; return;
+	}
+	S.link = link; S.demo = demo; document.body.className = ""; $("welcome").hidden = true;
+	say(demo ? "Demo: these signals are made up." : "Connecting..."); start(S.home);
+	let missed = 0, why = "", got = 0, idle = 0, ran = false;
+	while (S.link === link) {
+		const job = S.todo.shift();
+		if (job) {
+			const r = await link.ask(job.data);
+			const busy = r && r[0] === ST_BUSY;
+			if ((!r || busy) && performance.now() < job.until) { if (!S.todo.some((t) => t.kind === "start" || t.kind === job.kind)) S.todo.unshift(job); await wait(100); if (link.gone) { why = "The cable was unplugged."; break; } continue; }
+			if (!r) { why = "The radio does not answer. Is it on, and not in update mode?"; break; }
+			if (r[0] === 1) { why = "The radio does not have this yet: it needs the Tyrell file with the PC receiver."; break; }
+			if (busy) { why = "The radio is busy. Close the tool that is open on it and connect again."; break; }
+			if (r[0] && job.kind === "start") { why = "The radio cannot receive there, or it is locked with a PIN."; break; }
+			continue;
+		}
+		const d = await link.ask(request(OP.READ, [S.since, 4]));
+		if (!d || d[0] || d.length < 22) { if (link.gone || ++missed > 4) { why = link.gone ? "The cable was unplugged." : "Lost the radio."; break; } continue; }
+		missed = 0;
+		const m = parseRead(d);
+		if (!(m.flags & FLAG.ON)) { if (S.todo.length) continue; why = "The radio took its receiver back. Connect again to go on."; break; }
+		if (!(m.flags & FLAG.RUNS)) {		// its Home screen lets go of the receiver first: ask again
+			if (ran) { why = "A key on the radio stopped it. Connect again to go on."; break; }
+			const t = performance.now(); idle ||= t;
+			if (t - idle > 5000) { why = "The radio is busy. Close the tool that is open on it and connect again."; break; }
+			if (!S.todo.length) {
+				await wait(250);
+				const at = S.listen; order("start", startRequest(S.band)); if (at !== null) listen(at);
+			}
+			continue;
+		}
+		ran = true;
+		if (m.first === S.band.lo && m.step === S.band.step && !S.todo.length) {
+			if (!got++ && !demo) say("Connected. The radio cannot transmit while this page uses it.");
+			S.since = m.seq; S.am = !!(m.flags & FLAG.AM);
+			for (const r of m.levels) { if (S.listen === null || r.at === S.listen) { if (S.listen !== null && r.open) openUntil = Date.now() + 700; level(r); } }
+			if (S.listen !== null && m.flags & FLAG.LISTENS) {
+				sound(m.blocks); meter(m.dbm);
+				$("soundsay").textContent = m.flags & FLAG.BCAST ? "Broadcast radio plays on the radio's own speaker" : $("quiet").checked && Date.now() > openUntil ? "Quiet: no signal" : "";
+			} else if (S.listen === null) { $("freq").firstChild.data = mhz(m.hz) + " "; meter(null); }
+		}
+		await wait(S.listen === null ? 90 : 45);
+	}
+	if (S.link === link) S.link = null;
+	if (!link.gone) await link.ask(request(OP.STOP), 400);
+	await link.close();
+	recording(false); S.listen = null; S.todo = []; state(); meter(null);
+	document.body.className = "idle"; $("welcome").hidden = false; $("open").disabled = !navigator.serial; $("demo").disabled = false;
+	say(why || "Disconnected. The radio is back to normal.", !!why);
+}
+function meter(dbm) { $("level").textContent = dbm === null ? "" : `${dbm} dBm`; $("meter").firstChild.style.width = dbm === null ? 0 : `${Math.max(0, Math.min(100, (dbm + 125) / .85))}%`; }
+
+// ---- A made-up radio: speaks the same protocol, for trying the page and for its test ----
+function demoPort() {
+	let out, on = false, lo = 0, step = 1, n = 1, at = 0, seq = 0, since = 0, hears = false, sent = 0, t0 = 0, bseq = 0, k = 0, p = 0;
+	const air = [[145.5, -72], [145.6125, -88], [145.725, -64], [145.8, -101], [438.65, -70], [439.1, -92], [118.6, -80], [121.5, -96], [127.1, -68], [446.00625, -75], [446.04375, -90], [156.8, -84], [433.5, -78], [403, -86], [27.185, -91], [98.9, -50]];
+	const now = () => performance.now(), rnd = () => Math.random() - .5;
+	const strength = (hz) => { let v = -117 + rnd() * 7, open = false; air.forEach(([f, dbm], i) => { const d = Math.abs(hz - f * 1e6); if (d > 13000 || Math.sin(now() / (2600 + 700 * i) + i) < -.35) return; const x = dbm + rnd() * 4 - d / 400; if (x > v) { v = x; open = d < 1000; } }); return [Math.round(v), open]; };
+	const log = []; let tone = 0, tries = 0;
+	const push = (a) => { const [dbm, open] = strength(lo + a * step); log.push([a | (open ? 0x8000 : 0), dbm]); if (log.length > 32) log.shift(); seq++; };
+	const block = () => {
+		const open = strength(lo + at * step)[1], b = new Uint8Array(68); b[0] = p; b[1] = p >> 8; b[2] = k; b[3] = bseq++;
+		for (let i = 0; i < BLOCK; i++, tone++) {
+			const t = tone / RATE, note = [523, 659, 784, 659][Math.floor(t * 2) % 4], x = open ? 5200 * Math.sin(2 * Math.PI * note * t) * (1 - t * 2 % 1 * .7) + 500 * rnd() : 9000 * rnd();
+			const s = STEPS[k]; let d = Math.round(x) - p, c = d < 0 ? 8 : 0; d = Math.abs(d);
+			if (d >= s) { c |= 4; d -= s; } if (d >= s >> 1) { c |= 2; d -= s >> 1; } if (d >= s >> 2) c |= 1;
+			const m = (s >> 3) + (c & 4 ? s : 0) + (c & 2 ? s >> 1 : 0) + (c & 1 ? s >> 2 : 0);
+			p = Math.max(-32768, Math.min(32767, c & 8 ? p - m : p + m)); k = Math.max(0, Math.min(88, k + ((c & 7) < 4 ? -1 : (c & 7) * 2 - 6)));
+			b[4 + (i >> 1)] |= c << (i & 1 ? 4 : 0);
+		}
+		return b;
+	};
+	const answer = (d) => {
+		const v = new DataView(d.buffer, d.byteOffset, d.length);
+		if (d[0] === OP.START && d.length === 13) { on = true; if (!tries++) return [0]; hears = false; lo = v.getUint32(1, true); step = v.getUint32(9, true); n = (v.getUint32(5, true) - lo) / step + 1; if (n > 1024 || n % 1) return [2]; at = 0; since = now(); log.length = 0; return [0]; }
+		if (d[0] === OP.LISTEN && d.length === 4) { at = v.getUint16(1, true); hears = true; t0 = now(); sent = 0; since = now(); return [0]; }
+		if (d[0] === OP.SWEEP) { hears = false; since = now(); return [0]; }
+		if (d[0] === OP.STOP) { on = false; return [0]; }
+		if (d[0] !== OP.READ || d.length !== 5) return [2];
+		for (const every = hears ? 100 : 28; now() - since > every; since += every) { if (!hears) at = (at + 1) % n; push(at); }
+		const news = log.slice(-Math.min(log.length, seq - v.getUint32(1, true) >>> 0) || log.length), blocks = [];
+		if (hears) { const due = Math.floor((now() - t0) / 16); if (due - sent > 15) sent = due - 15; for (; sent < due && blocks.length < 12 * 68; sent++) blocks.push(...block()); }
+		const h = new DataView(new ArrayBuffer(21)), am = lo >= 108e6 && lo < 137e6; h.setUint8(1, on | (tries > 1 ? 2 : 0) | (hears ? 4 : 0) | (am ? 8 : 0)); h.setUint32(2, lo + at * step, true); h.setUint32(6, lo, true); h.setUint32(10, step, true);
+		h.setInt16(14, log.at(-1)?.[1] ?? -120, true); h.setUint32(16, seq, true); const fresh = seq === v.getUint32(1, true) ? [] : news; h.setUint8(20, fresh.length);
+		return [...new Uint8Array(h.buffer), ...fresh.flatMap(([a, dbm]) => [a & 255, a >> 8, dbm & 255]), blocks.length / 68, ...blocks];
+	};
+	return { open() { this.readable = new ReadableStream({ start(c) { out = c; } }); this.writable = new WritableStream({ write(f) {
+		const r = frame(f[2] | 0x80, f[3], Uint8Array.from(answer(f.subarray(6, f.length - 2)))); setTimeout(() => { for (let i = 0; i < r.length; i += 200) out.enqueue(r.slice(i, i + 200)); }, r.length / 11.5); } }); }, close() {} };
+}
+
+// ---- Buttons ----
+const FILTERS = [0x1FC9, 0x1A86, 0x0403, 0x10C4, 0x067B].map((usbVendorId) => ({ usbVendorId }));
+$("connect").onclick = () => { S.link = null; };
+$("open").onclick = async () => {
+	let port;
+	try { port = await navigator.serial.requestPort({ filters: FILTERS }); } catch { say("No cable was chosen."); return; }
+	run(port, false);
+};
+$("demo").onclick = () => run(demoPort(), true);
+for (const b of BANDS) { const x = document.createElement("button"); x.textContent = b.name; x.onclick = () => start(b); $("bands").append(x); }
+$("whole").onclick = () => start(S.home);
+$("sweep").onclick = sweepOn;
+$("tune").onclick = () => {
+	const f = Number($("go").value.trim().replace(",", "."));
+	if (!(f >= 18 && f <= 1000)) { say("Type a frequency in MHz, for example 145.500", true); return; }
+	if (!S.link) { say("Connect the radio first."); return; }
+	goTo(Math.round(f * 1e6));
+};
+$("go").onkeydown = (e) => { if (e.key === "Enter") $("tune").click(); };
+$("volume").oninput = volume;
+$("speaker").onchange = () => { if (S.listen !== null) listen(S.listen); };
+$("record").onclick = () => recording(!record);
+addEventListener("keydown", (e) => {
+	if (S.listen === null || e.target.matches("input,select")) return;
+	if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); listen(S.listen + (e.key === "ArrowLeft" ? -1 : 1)); }
+	if (e.key === "Escape") sweepOn();
+});
+const band = $("band"), atX = (x) => Math.max(0, Math.min(S.n - 1, Math.floor(x / band.clientWidth * S.n)));
+// A click beside a signal means the signal: the strongest within a few pixels
+function nearSignal(x) {
+	const r = Math.min(4, Math.ceil(6 / band.clientWidth * S.n)), at = atX(x); let best = at;
+	for (let i = Math.max(0, at - r); i <= Math.min(S.n - 1, at + r); i++) if (S.peak[i] > (S.peak[best] || -200) + 6) best = i;
+	return best;
+}
+band.onpointerdown = (e) => { S.drag = { x: e.offsetX, to: e.offsetX }; band.setPointerCapture(e.pointerId); };
+band.onpointermove = (e) => {
+	const tip = $("tip"), at = atX(e.offsetX); tip.hidden = false;
+	tip.textContent = `${mhz(S.band.lo + at * S.band.step)} MHz${Number.isNaN(S.level[at]) ? "" : `  ${S.level[at]} dBm`}`;
+	tip.style.top = `${e.offsetY + 18}px`; tip.style.left = `${Math.min(e.offsetX + 12, band.clientWidth - tip.offsetWidth - 4)}px`;
+	if (S.drag) { S.drag.to = e.offsetX; S.drag.moved ||= Math.abs(S.drag.to - S.drag.x) > 12; S.dirty = true; }
+};
+band.onpointerleave = () => { $("tip").hidden = true; };
+band.onpointerup = (e) => {
+	const d = S.drag; S.drag = null; S.dirty = true;
+	if (!d || !S.link) return;
+	if (!d.moved) { listen(nearSignal(e.offsetX)); return; }
+	const a = atX(Math.min(d.x, d.to)), b = atX(Math.max(d.x, d.to));
+	if (b - a >= 4) start({ name: "", lo: S.band.lo + a * S.band.step, hi: S.band.lo + b * S.band.step, step: S.band.step }, { keep: true });
+};
+band.onpointercancel = () => { S.drag = null; };
+addEventListener("resize", () => { S.dirty = S.dirtySound = true; });
+useBand(BANDS[0]); state();
+if (!navigator.serial) { $("open").disabled = true; $("need").textContent = "To use a radio, open this page in Edge or Chrome on a computer. The demo works here too."; }
+// Behind the start screen: a waterfall of made-up signals, drawn once
+{
+	const c = $("still"), n = 200, m = 90, f = new Fall(n, m); c.width = n; c.height = m;
+	const air = [[104, .75, 5], [128, .5, 9], [141, .95, 7], [157, .42, 13], [176, .8, 4], [188, .55, 11]];
+	for (let y = 0; y < m; y++) { for (let x = 0; x < n; x++) { let v = .1 + Math.random() * .09; for (const [at, p, k] of air) if (Math.sin(y / k + at) > -.15) v = Math.max(v, p * Math.exp(-((x - at) ** 2) / 1.6)); paint(f.row, x, v); } f.down(); f.put(); }
+	c.getContext("2d").drawImage(f.c, 0, 0);
+}
+setInterval(drawHeard, 1000);
+(function draw() { if (S.dirty) { S.dirty = false; drawBand(); } if (S.dirtySound) { S.dirtySound = false; drawSound(); } requestAnimationFrame(draw); })();
+</script></body></html>
