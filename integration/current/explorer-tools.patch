@@ -1,3 +1,15 @@
+diff --git a/boards/dm32/config.mk b/boards/dm32/config.mk
+index 7068b6e91c57ce32e2e9c7272fece35bde15340a..35e6870c169a5ff45c1f197e1507b13c353ee481 100644
+--- a/boards/dm32/config.mk
++++ b/boards/dm32/config.mk
+@@ -37,6 +37,7 @@ CONFIG_DIGITAL_RX_TRIM ?= $(CONFIG_DMR)
+ # Include the full receive table in VFO scans by default; an explicit Tools > RX past bands choice is preserved.
+ CONFIG_RX_EXT_ON ?= y
+ CONFIG_RSSI_GRAPH ?= y
++CONFIG_PC_RX ?= y
+ # Frequency Scan and Morse are ordinary tools; explicit build switches can omit either.
+ CONFIG_RTC ?= y
+ CONFIG_MONITOR_SCAN ?= $(if $(and $(filter y,$(CONFIG_FM)),$(filter y,$(CONFIG_VFO))),y,n)
 diff --git a/boards/dm32/freertos_board.h b/boards/dm32/freertos_board.h
 index 30ab0d65a248cbfc8fbac10e40eca71e8a0bf9fb..244627bb56ffe876427189c060804146454a5fa7 100644
 --- a/boards/dm32/freertos_board.h
@@ -16,6 +28,206 @@ index 30ab0d65a248cbfc8fbac10e40eca71e8a0bf9fb..244627bb56ffe876427189c060804146
  #else
  // Smaller digital-mode sets can use larger task frames after LTO.
  // Add space for those stacks while keeping the same heap headroom.
+diff --git a/config/features.mk b/config/features.mk
+index 5ca627ab80ed4ea59d5d017bca0c3fd42500971d..65b3af02cda10545335886f4bbef8bb80f068990 100644
+--- a/config/features.mk
++++ b/config/features.mk
+@@ -435,6 +435,9 @@ FEATURES += HOTSPOT_M17
+ CONFIG_MONITOR_SCAN ?= n
+ # Experimental carrier-envelope Morse reception and local practice.
+ CONFIG_CW ?= n
++# The band sweep and the received sound for a computer (docs/spec/debuglink.md 3.31): needs MONITOR_SCAN, CW, DEBUGLINK
++CONFIG_PC_RX ?= n
++FEATURES += PC_RX
+ ifneq ($(BOARD),dm32)
+ BOARD_UNSUPPORTED += MONITOR_SCAN CW
+ # The registry runs Make for every board and inherits the target's flag assignments.
+diff --git a/core/config.h b/core/config.h
+index 4ea9be62d5239aaa80e1fae6e433e28c1e699d16..9ef4c9b210889f2447bd9fe1349dd021a6ad77a7 100644
+--- a/core/config.h
++++ b/core/config.h
+@@ -7,6 +7,9 @@
+ #ifndef RFOUNDRY_CONFIG_H
+ #define RFOUNDRY_CONFIG_H
+ 
++#ifndef CONFIG_PC_RX
++#define CONFIG_PC_RX 0	// needs CONFIG_MONITOR_SCAN, CONFIG_CW and CONFIG_DEBUGLINK
++#endif
+ #ifndef CONFIG_AIR_RX_ADAPT
+ #define CONFIG_AIR_RX_ADAPT 0
+ #endif
+diff --git a/core/debuglink/debuglink.c b/core/debuglink/debuglink.c
+index 05e5fd70d5458067f8116b3156b21839b5fac025..49ffb5fc09a14bc15a7b135d03a69dd148bf0be3 100644
+--- a/core/debuglink/debuglink.c
++++ b/core/debuglink/debuglink.c
+@@ -892,6 +892,10 @@ static size_t handle(uint8_t cmd, const uint8_t *req, uint16_t len, uint8_t *out
+ 		return debuglink_cmd_hwopt(req, len, out, cap);
+ 	case DL_CMD_SATELLITE:
+ 		return debuglink_cmd_satellite(req, len, out, cap);
++#if CONFIG_PC_RX
++	case DL_CMD_PC_RX:
++		return debuglink_cmd_pc_rx(req, len, out, cap);
++#endif
+ #if CONFIG_AIR_RAW
+ 	case DL_CMD_AIR:
+ 		return debuglink_cmd_air(req, len, out, cap);
+diff --git a/core/debuglink/debuglink.h b/core/debuglink/debuglink.h
+index 2275202de7c8bf989a367b622f0774d87f0faab9..f8c7ebc5accdc28ad0b13211975ba452c0e11855 100644
+--- a/core/debuglink/debuglink.h
++++ b/core/debuglink/debuglink.h
+@@ -143,6 +143,8 @@ void debuglink_dmr_data_reset(void);
+ size_t debuglink_cmd_audio_probe(const uint8_t *req, uint16_t len, uint8_t *out, size_t cap);
+ // Satellite TLE transaction protocol (debuglink_satellite.c); unavailable without CONFIG_SATELLITE_TLE
+ size_t debuglink_cmd_satellite(const uint8_t *req, uint16_t len, uint8_t *out, size_t cap);
++// The receiver for a computer (debuglink_pc_rx.c; CONFIG_PC_RX)
++size_t debuglink_cmd_pc_rx(const uint8_t *req, uint16_t len, uint8_t *out, size_t cap);
+ // The dmr_ext section (debuglink_view_ext.c): emergency state, alert and settings, the ETSI data counters, CW ID
+ void debuglink_view_dmr_ext(dl_text_t *t);
+ // The roam section (debuglink_view_roam.c); built without CONFIG_DMR_ROAMING it says "roam.built=0"
+diff --git a/core/debuglink/debuglink_pc_rx.c b/core/debuglink/debuglink_pc_rx.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..2232d64618daf9fa054a1b83999d4ce12c8be6fc
+--- /dev/null
++++ b/core/debuglink/debuglink_pc_rx.c
+@@ -0,0 +1,108 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Copyright (c) 2026 Tyrell
++// DL_CMD_PC_RX (docs/spec/debuglink.md): the receiver for a computer. Receive only: it works through the band sweep
++// (core/radio/explorer_sm.inc), which blocks every transmitter, and gives the radio back when the computer stops asking.
++#include <string.h>
++#include "config.h"
++#if CONFIG_PC_RX
++#include "board.h"
++#include "hal_time.h"
++#include "debuglink/debuglink.h"
++#include "debuglink/debuglink_proto.h"
++#include "hostlink/hostlink_view.h"
++#include "radio/pc_rx.h"
++#include "radio/radio.h"
++
++_Static_assert(sizeof(pc_rx_block_t) == 68u, "sent as it is");
++
++static void put32(uint8_t *p, uint32_t v)
++{
++	memcpy(p, &v, 4);	// every target is little endian
++}
++
++static uint32_t get32(const uint8_t *p)
++{
++	uint32_t v;
++	memcpy(&v, p, 4);
++	return v;
++}
++
++static size_t start(const uint8_t *req, uint8_t *out)
++{
++	uint32_t lo = get32(req), hi = get32(req + 4);
++	const radio_view_t *v = &hostlink_view;
++	if (!board_in_band(lo, false) || !board_in_band(hi, false)) {
++		out[0] = DL_ST_BAD_ARG;
++		return 1;
++	}
++	radio_get_view(&hostlink_view);
++	if (!pc_rx_on && (v->monitor_scan.state != MC_OFF || v->scan || v->state == RS_TX)) {
++		out[0] = DL_ST_BUSY;	// a tool of the radio's own is using the receiver
++		return 1;
++	}
++	pc_rx_seen_ms = hal_millis();
++	pc_rx_on = true;		// Home lets go of the receiver for it: the first try can come too early
++	out[0] = radio_req_monitor_band(lo, hi, get32(req + 8), -110, 0, 0) ? DL_ST_OK : DL_ST_BUSY;
++	return 1;
++}
++
++static size_t read_all(uint32_t since, uint8_t *out, size_t cap)
++{
++	const radio_view_t *v = &hostlink_view;
++	const radio_monitor_view_t *m = &v->monitor_scan;
++	radio_get_view(&hostlink_view);
++	int16_t dbm = m->rssi_dbm;
++	uint32_t from = m->sweep_base, seq = m->sweep_seq;
++	if (seq - from > RADIO_SWEEP_RING)
++		from = seq - RADIO_SWEEP_RING;
++	if (seq - since < seq - from)
++		from = since;
++	out[0] = DL_ST_OK;
++	out[1] = (uint8_t)((pc_rx_on ? DL_PC_RX_ON : 0u) | (m->band && !m->restore_fault ? DL_PC_RX_RUNS : 0u) |
++		(m->manual_audio ? DL_PC_RX_LISTENS : 0u) | (v->am ? DL_PC_RX_AM : 0u) | (v->bcast ? DL_PC_RX_BCAST : 0u));
++	put32(out + 2, m->sweep_hz);
++	put32(out + 6, m->spectrum_first);
++	put32(out + 10, m->spectrum_step);
++	memcpy(out + 14, &dbm, 2);
++	put32(out + 16, seq);
++	out[20] = (uint8_t)(seq - from);
++	size_t n = 21;
++	for (; from != seq; ++from, n += 3) {
++		const radio_sweep_t *r = &m->sweep[from % RADIO_SWEEP_RING];
++		out[n] = (uint8_t)r->at;
++		out[n + 1] = (uint8_t)(r->at >> 8 | (r->open ? 0x80u : 0u));
++		out[n + 2] = (uint8_t)r->dbm;
++	}
++	uint8_t *blocks = &out[n++];
++	pc_rx_block_t b;
++	for (*blocks = 0; n + sizeof b <= cap && pc_rx_take(&b); n += sizeof b, ++*blocks)
++		memcpy(out + n, &b, sizeof b);
++	return n;
++}
++
++size_t debuglink_cmd_pc_rx(const uint8_t *req, uint16_t len, uint8_t *out, size_t cap)
++{
++	uint8_t op = len ? req[0] : 0xFFu;
++	if (op == DL_PC_RX_OP_START && len == 13)
++		return start(req + 1, out);
++	out[0] = DL_ST_BAD_ARG;
++	if (op == DL_PC_RX_OP_READ && len == 5) {
++		if (pc_rx_on)
++			pc_rx_seen_ms = hal_millis();
++		return read_all(get32(req + 1), out, cap);
++	}
++	if (!pc_rx_on)
++		return 1;
++	if (op == DL_PC_RX_OP_LISTEN && len == 4)
++		radio_req_monitor_hunt((uint16_t)(req[1] | req[2] << 8), req[3] ? RADIO_HUNT_SPEAKER : RADIO_HUNT_SILENT);
++	else if (op == DL_PC_RX_OP_SWEEP)
++		radio_req_monitor_scan(RADIO_MONITOR_RESUME);
++	else if (op == DL_PC_RX_OP_STOP) {
++		pc_rx_on = false;
++		radio_req_monitor_scan(RADIO_MONITOR_STOP);
++	} else
++		return 1;
++	out[0] = DL_ST_OK;
++	return 1;
++}
++#endif
+diff --git a/core/debuglink/debuglink_proto.h b/core/debuglink/debuglink_proto.h
+index 69b7adf28b7640e6823cdc58d3472f2a1ea3234b..5e1efb427f58d15d24802bb1b8f7ef9a722456f6 100644
+--- a/core/debuglink/debuglink_proto.h
++++ b/core/debuglink/debuglink_proto.h
+@@ -39,8 +39,25 @@ enum {
+ 	DL_CMD_CPKV		= 0x23,	// a key of the codeplug settings area: read, write, remove (debuglink_cpkv.c, 3.27)
+ 	DL_CMD_AIR		= 0x24,	// the air interface on the bench: tap, session, RX, TX (CONFIG_AIR_RAW; debuglink_air.c, 3.28)
+ 	DL_CMD_SATELLITE	= 0x26,	// selected satellite TLE records (debuglink_satellite.c; CONFIG_SATELLITE_TLE, 3.30)
++	DL_CMD_PC_RX		= 0x27,	// the receiver for a computer (debuglink_pc_rx.c; CONFIG_PC_RX, 3.31)
+ };
+ 
++// DL_CMD_PC_RX operations (first payload byte; docs/spec/debuglink.md 3.31). Little endian
++enum {
++	DL_PC_RX_OP_START = 1,	// lo Hz u32, hi Hz u32, step Hz u32 -> none: take the receiver and sweep (busy: try again)
++	DL_PC_RX_OP_LISTEN,	// raster position u16, the radio's speaker u8 -> none: stay there, send the sound
++	DL_PC_RX_OP_SWEEP,	// none -> none: go on sweeping
++	DL_PC_RX_OP_STOP,	// none -> none: give the radio back
++	DL_PC_RX_OP_READ,	// levels since u32 -> flags u8 (DL_PC_RX_*), now Hz u32, lo Hz u32, step Hz u32, dBm i16,
++				// levels so far u32, count u8, count x (position u15 + squelch open in the top bit, dBm i8),
++				// blocks u8, sound blocks (pc_rx_block_t)
++};
++#define DL_PC_RX_ON		0x01u	// the computer still has the receiver
++#define DL_PC_RX_RUNS		0x02u
++#define DL_PC_RX_LISTENS	0x04u
++#define DL_PC_RX_AM		0x08u
++#define DL_PC_RX_BCAST		0x10u	// the broadcast receiver: its sound is only on the radio's speaker
++
+ // DL_CMD_T3 operations (first payload byte; docs/spec/debuglink.md 3.26). Little endian
+ enum {
+ 	DL_T3_RESET = 1,	// the staged system back to empty
 diff --git a/core/radio/airpic.c b/core/radio/airpic.c
 new file mode 100644
 index 0000000000000000000000000000000000000000..4f5463a4e7a748bc649c109212f7fbfbeb141a3f
@@ -504,10 +716,10 @@ index 0000000000000000000000000000000000000000..f1892c01b135750aa87b6cd831314607
 +#endif
 diff --git a/core/radio/explorer_sm.inc b/core/radio/explorer_sm.inc
 new file mode 100644
-index 0000000000000000000000000000000000000000..2bdeef0c3276bff579b77566ca3576c3756031b0
+index 0000000000000000000000000000000000000000..dad877b56108b0991a7679ee88bc5bdcc0d84db3
 --- /dev/null
 +++ b/core/radio/explorer_sm.inc
-@@ -0,0 +1,384 @@
+@@ -0,0 +1,434 @@
 +/* SPDX-License-Identifier: GPL-3.0-or-later */
 +/* Copyright (c) 2026 Tyrell */
 +/* Explorer tools, radio task side: band sweep, activity hits, listening on a bin and the broadcast hopper.
@@ -710,6 +922,10 @@ index 0000000000000000000000000000000000000000..2bdeef0c3276bff579b77566ca3576c3
 +	if (!monitor_allowed(hz, NULL))
 +		return;
 +	bool retune = (hz != scan->hz || !scan->cfg.hop_ms) && !(hunt && sm->hunt && hz == scan->hz);
++#if CONFIG_PC_RX
++	if (retune)
++		pc_rx_capture_stop(sm);
++#endif
 +	sm->hunt = (uint8_t)hunt;
 +	sm->smart_hold = false;			// asked for: stays until told to go on
 +	sm->hunt_dbm = -160;
@@ -892,6 +1108,52 @@ index 0000000000000000000000000000000000000000..2bdeef0c3276bff579b77566ca3576c3
 +	}
 +}
 +#endif
++
++#if CONFIG_PC_RX
++// ---- The receiver for a computer (radio/pc_rx.h) ----
++
++static void pc_rx_capture_stop(radio_sm_t *sm)
++{
++	if (sm->pc_rx_capture) {
++		sm->pc_rx_capture = false;
++		board.afsk->rx_stop();
++	}
++}
++
++// Every radio tick while a computer has the receiver: hand over the sound, and notice when the computer is gone
++static __attribute__((noinline)) void pc_rx_tick(radio_sm_t *sm, uint32_t now_ms)
++{
++	const hal_afsk_t *h = board.afsk;
++	bool ours = sm->monitor_session.owns_rx && sm->monitor_session.scan.cfg.band;
++	if ((int32_t)(now_ms - pc_rx_seen_ms) > (int32_t)PC_RX_GONE_MS) {
++		pc_rx_on = false;
++		if (ours)
++			(void)monitor_stop(sm, now_ms);
++		return;
++	}
++	if (!ours || !sm->view.monitor_scan.manual_audio || sm->view.bcast || now_ms - sm->monitor_clock < MONITOR_SETTLE_MS)
++		return;
++	if (!sm->pc_rx_capture) {
++#if CONFIG_APRS_RX
++		aprs_rx_stop();
++#endif
++#if RADIO_MDC_RX
++		mdc_rx_stop(sm);
++#endif
++		sm->pc_rx_capture = h && h->rx_start && h->rx_start();
++		return;
++	}
++	if (h->rx_discontinuity)
++		(void)h->rx_discontinuity();	// a gap in the sound is only that
++	static int16_t pcm[64];		// not on the stack: monitor_stop above is on the task's deepest path
++	for (unsigned i = 0; i < 8u; ++i) {
++		uint16_t n = h->rx_read(pcm, 64);
++		if (!n)
++			break;
++		pc_rx_feed(pcm, n);
++	}
++}
++#endif
 diff --git a/core/radio/monitor_cw.h b/core/radio/monitor_cw.h
 index 9a98414f8b9f124d40bb826a274d48a2501a8567..f155eea015ad646a7c07c53eb6cdef65abb37710 100644
 --- a/core/radio/monitor_cw.h
@@ -908,6 +1170,125 @@ index 9a98414f8b9f124d40bb826a274d48a2501a8567..f155eea015ad646a7c07c53eb6cdef65
      // Enumerated sweeps use list[]. Single-frequency AUTO uses the storage for its passive channel map.
      union {
          uint32_t list[MC_LIST_MAX];
+diff --git a/core/radio/pc_rx.c b/core/radio/pc_rx.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba10bc14442023079b317cb4a35e944982b1d597
+--- /dev/null
++++ b/core/radio/pc_rx.c
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Copyright (c) 2026 Tyrell
++// Sound for a computer (pc_rx.h)
++#include "config.h"
++#if CONFIG_PC_RX
++#include "radio/pc_rx.h"
++
++volatile bool pc_rx_on;
++volatile uint32_t pc_rx_seen_ms;
++
++static pc_rx_block_t ring[PC_RX_BLOCKS];
++static volatile uint8_t head, tail;	// free running: the radio task moves head, the host task tail
++static uint8_t fill, seq;		// samples in ring[head]
++static int32_t predicted;
++static int8_t at;
++
++// The step sizes of IMA ADPCM
++static const uint16_t steps[89] = {
++	7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107,
++	118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796, 876, 963,
++	1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894,
++	6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794,
++	32767,
++};
++
++static uint8_t encode(int16_t pcm)
++{
++	int32_t step = steps[at], diff = pcm - predicted, moved = step >> 3;
++	uint8_t code = diff < 0 ? 8u : 0u;
++	if (diff < 0)
++		diff = -diff;
++	for (uint8_t bit = 4u; bit; bit >>= 1, step >>= 1)
++		if (diff >= step) {
++			code |= bit;
++			diff -= step;
++			moved += step;
++		}
++	predicted += code & 8u ? -moved : moved;
++	predicted = predicted > 32767 ? 32767 : predicted < -32768 ? -32768 : predicted;
++	int size = code & 7, next = at + (size < 4 ? -1 : 2 * size - 6);
++	at = (int8_t)(next < 0 ? 0 : next > 88 ? 88 : next);
++	return code;
++}
++
++void pc_rx_feed(const int16_t *pcm, uint16_t n)
++{
++	for (; n; --n, ++pcm) {
++		pc_rx_block_t *b = &ring[head % PC_RX_BLOCKS];
++		if (!fill) {
++			b->predicted = (int16_t)predicted;
++			b->index = (uint8_t)at;
++			b->seq = seq++;
++		}
++		uint8_t code = encode(*pcm);
++		if (fill & 1u)
++			b->data[fill / 2u] |= (uint8_t)(code << 4);
++		else
++			b->data[fill / 2u] = code;
++		if (++fill < PC_RX_BLOCK)
++			continue;
++		fill = 0;
++		__asm__ volatile("" ::: "memory");
++		if ((uint8_t)(head - tail) < PC_RX_BLOCKS - 1u)
++			head++;		// else nobody reads: this one is written over
++	}
++}
++
++bool pc_rx_take(pc_rx_block_t *out)
++{
++	if (head == tail)
++		return false;
++	*out = ring[tail % PC_RX_BLOCKS];
++	__asm__ volatile("" ::: "memory");
++	tail++;
++	return true;
++}
++#endif
+diff --git a/core/radio/pc_rx.h b/core/radio/pc_rx.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..1b82c5c38d2fbcd9dfc0fdb13a226d8a03ffdd26
+--- /dev/null
++++ b/core/radio/pc_rx.h
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Copyright (c) 2026 Tyrell
++// Receiver for a computer (docs/spec/debuglink.md, PC_RX): the band sweep's levels and the received sound over the
++// programming cable. Here is what the radio task and the host task share: who asked, and the sound in blocks of
++// IMA ADPCM (4 bits a sample, 8 kHz), each with the decoder's state, so a lost one costs only itself.
++#ifndef PC_RX_H
++#define PC_RX_H
++
++#include <stdint.h>
++#include <stdbool.h>
++
++#define PC_RX_BLOCK	128u	// samples
++#define PC_RX_BLOCKS	16u	// kept for the host, a power of two: 256 ms
++#define PC_RX_GONE_MS	5000u	// the host did not ask for so long: it is gone, give the radio back
++
++typedef struct {
++	int16_t predicted;	// the decoder's state before the first sample
++	uint8_t index, seq;	// seq counts every block, sent or lost
++	uint8_t data[PC_RX_BLOCK / 2u];	// low nibble first
++} pc_rx_block_t;
++
++extern volatile bool pc_rx_on;		// a computer has the receiver. Set by the host task, cleared by any
++extern volatile uint32_t pc_rx_seen_ms;	// when it last asked
++
++// Radio task: sound received
++void pc_rx_feed(const int16_t *pcm, uint16_t n);
++// Host task: the oldest block, false when there is none
++bool pc_rx_take(pc_rx_block_t *out);
++
++#endif
 diff --git a/core/radio/radio.h b/core/radio/radio.h
 index 4f2e5cc1cb93300cd12debba8c3515afa60031a2..ced8f2deb48680586446d6ded9d0127a7d428980 100644
 --- a/core/radio/radio.h
@@ -983,7 +1364,7 @@ index 4f2e5cc1cb93300cd12debba8c3515afa60031a2..ced8f2deb48680586446d6ded9d0127a
  void radio_req_cw(uint8_t action, uint8_t wpm, uint16_t pitch_hz);
  bool radio_req_cw_text(const char *text, uint8_t len, uint8_t wpm, uint16_t pitch_hz);
 diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
-index d85bf94a9b082f788c039195219121d9cab20701..365b89dfcd907ae409f6d0561f3f1266c081ad3f 100644
+index d85bf94a9b082f788c039195219121d9cab20701..3edd3479ab86d84bee9daab15bf5ad53bd05c18b 100644
 --- a/core/radio/radio_sm.c
 +++ b/core/radio/radio_sm.c
 @@ -10445,15 +10445,22 @@ static uint32_t monitor_first(const struct mc_cfg *cfg, uint32_t from)
@@ -1030,18 +1411,22 @@ index d85bf94a9b082f788c039195219121d9cab20701..365b89dfcd907ae409f6d0561f3f1266
  		return false;
  #endif
  	bool analog_rx=sm->monitor_spectrum_starting && sm->view.state==RS_RX &&
-@@ -10897,6 +10907,10 @@ static const struct mc_radio_ops monitor_ops = {
+@@ -10897,6 +10907,14 @@ static const struct mc_radio_ops monitor_ops = {
  };
  
  #include "radio/rf_capture_impl.inc"
 +static bool monitor_stop(radio_sm_t *sm, uint32_t now_ms);
 +static void monitor_close_audio(radio_sm_t *sm);
 +#include "radio/smartscan.h"
++#if CONFIG_PC_RX
++#include "radio/pc_rx.h"
++static void pc_rx_capture_stop(radio_sm_t *sm);
++#endif
 +#include "radio/explorer_sm.inc"
  
  static void monitor_spectrum_start(radio_sm_t *sm, const struct mc_cfg *cfg, bool started)
  {
-@@ -10909,6 +10923,12 @@ static void monitor_spectrum_start(radio_sm_t *sm, const struct mc_cfg *cfg, boo
+@@ -10909,6 +10927,12 @@ static void monitor_spectrum_start(radio_sm_t *sm, const struct mc_cfg *cfg, boo
  	memset(v->spectrum_row, 0, sizeof v->spectrum_row);
  	if (!started || cfg->auto_digital || cfg->list_count || !cfg->step || cfg->hi <= cfg->lo)
  		return;
@@ -1054,7 +1439,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..365b89dfcd907ae409f6d0561f3f1266
  	uint32_t span = cfg->hi - cfg->lo;
  	if (span / cfg->step > 64u || span / cfg->step < 1u ||
  	    !rf_capture_reset(&sm->monitor_spectrum, cfg->lo, cfg->step))
-@@ -10927,7 +10947,10 @@ bool radio_sm_monitor_start(radio_sm_t *sm, const struct mc_cfg *requested, uint
+@@ -10927,7 +10951,10 @@ bool radio_sm_monitor_start(radio_sm_t *sm, const struct mc_cfg *requested, uint
      bool rezoom=session->owns_rx;
      if(rezoom && (!requested->spectrum_only || !session->scan.cfg.spectrum_only || session->restore_fault))
          return false;
@@ -1066,7 +1451,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..365b89dfcd907ae409f6d0561f3f1266
          uint32_t lo=requested->lo,hi=requested->hi,step=requested->step;
          uint32_t center=rezoom?sm->monitor_saved_ch.rx_hz:sm->view.ch.rx_hz;
          if(requested->auto_digital || requested->list_count || requested->filter!=MC_ANALOG ||
-@@ -10968,6 +10991,7 @@ bool radio_sm_monitor_start(radio_sm_t *sm, const struct mc_cfg *requested, uint
+@@ -10968,6 +10995,7 @@ bool radio_sm_monitor_start(radio_sm_t *sm, const struct mc_cfg *requested, uint
          mc_session_start(session,&cfg,now_ms,&monitor_ops,sm);
      sm->monitor_spectrum_starting=false;
  	monitor_spectrum_start(sm, &cfg, action == MC_TUNE);
@@ -1074,7 +1459,17 @@ index d85bf94a9b082f788c039195219121d9cab20701..365b89dfcd907ae409f6d0561f3f1266
  	monitor_view_update(sm);
  	return action == MC_TUNE;
  }
-@@ -11017,6 +11041,10 @@ static void monitor_next_scan_stop(radio_sm_t *sm, uint32_t now_ms)
+@@ -10988,6 +11016,9 @@ static bool monitor_auto_start(radio_sm_t *sm, uint32_t now_ms, bool scan_visit)
+ 
+ static void monitor_close_audio(radio_sm_t *sm)
+ {
++#if CONFIG_PC_RX
++	pc_rx_capture_stop(sm);
++#endif
+ 	if (sm->view.monitor_scan.manual_audio) {
+ 		sm->view.monitor_scan.manual_audio = false;
+ 		monitor_audio(sm, false);
+@@ -11017,6 +11048,10 @@ static void monitor_next_scan_stop(radio_sm_t *sm, uint32_t now_ms)
  
  static void monitor_command(radio_sm_t *sm, int32_t cmd, uint32_t now_ms)
  {
@@ -1085,7 +1480,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..365b89dfcd907ae409f6d0561f3f1266
  	if (cmd == RADIO_MONITOR_SPECTRUM) {
  		struct mc_session *session = &sm->monitor_session;
  		radio_monitor_view_t *v = &sm->view.monitor_scan;
-@@ -11050,6 +11078,18 @@ static void monitor_command(radio_sm_t *sm, int32_t cmd, uint32_t now_ms)
+@@ -11050,6 +11085,18 @@ static void monitor_command(radio_sm_t *sm, int32_t cmd, uint32_t now_ms)
  	struct mc_session *s = &sm->monitor_session;
  	if (!s->owns_rx || s->restore_fault)
  		return;
@@ -1104,7 +1499,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..365b89dfcd907ae409f6d0561f3f1266
  	sm->monitor_clock = now_ms;
  	if (cmd == RADIO_MONITOR_PAUSE) {
  		if (s->scan.cfg.filter == MC_FREQ_COPY)
-@@ -11109,7 +11149,7 @@ static void monitor_listen_key(radio_sm_t *sm, bool down, uint32_t now_ms)
+@@ -11109,7 +11156,7 @@ static void monitor_listen_key(radio_sm_t *sm, bool down, uint32_t now_ms)
  {
  	struct mc_session *s = &sm->monitor_session;
  	struct mc_scan *scan = &s->scan;
@@ -1113,7 +1508,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..365b89dfcd907ae409f6d0561f3f1266
  		return;
  	bool listening = sm->view.monitor_scan.manual_audio;
  	if (down == listening)
-@@ -11378,8 +11418,18 @@ static void monitor_tick(radio_sm_t *sm, uint32_t now_ms)
+@@ -11378,8 +11425,18 @@ static void monitor_tick(radio_sm_t *sm, uint32_t now_ms)
  {
  	struct mc_session *session = &sm->monitor_session;
  	struct mc_scan *scan = &session->scan;
@@ -1132,7 +1527,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..365b89dfcd907ae409f6d0561f3f1266
  	if (scan->cfg.filter == MC_FREQ_COPY) {
  		monitor_copy_tick(sm, now_ms);
  		return;
-@@ -11488,6 +11538,11 @@ static void monitor_tick(radio_sm_t *sm, uint32_t now_ms)
+@@ -11488,6 +11545,11 @@ static void monitor_tick(radio_sm_t *sm, uint32_t now_ms)
  		v->spectrum_peak_bin=sm->monitor_spectrum.row_peak_bin;
  		changed(sm);
  	}
@@ -1144,7 +1539,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..365b89dfcd907ae409f6d0561f3f1266
  	if (scan->state == MC_VERIFY && sm->monitor_probe < MONITOR_PROBES &&
  	    now_ms - sm->monitor_probe_ms >= MONITOR_SETTLE_MS) {
  		sample.evidence = monitor_evidence(sm, &st, now_ms);
-@@ -11567,6 +11622,8 @@ static void monitor_tick(radio_sm_t *sm, uint32_t now_ms)
+@@ -11567,6 +11629,8 @@ static void monitor_tick(radio_sm_t *sm, uint32_t now_ms)
  #include "radio/pc_aw_impl.inc"
  #include "hal_baseband.h"
  #include "radio/pc_paging_impl.inc"
@@ -1153,7 +1548,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..365b89dfcd907ae409f6d0561f3f1266
  
  static void cw_receive_stop(radio_sm_t *sm)
  {
-@@ -11631,9 +11688,24 @@ static bool cw_tool_available(const radio_sm_t *sm)
+@@ -11631,9 +11695,24 @@ static bool cw_tool_available(const radio_sm_t *sm)
  
  static bool cw_tool_in_use(const radio_sm_t *sm)
  {
@@ -1179,7 +1574,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..365b89dfcd907ae409f6d0561f3f1266
  static void cw_rf_stop(radio_sm_t *sm, uint32_t now_ms)
  {
  	if (!sm->view.cw.rf_tx)
-@@ -11651,6 +11723,10 @@ static void cw_rf_stop(radio_sm_t *sm, uint32_t now_ms)
+@@ -11651,6 +11730,10 @@ static void cw_rf_stop(radio_sm_t *sm, uint32_t now_ms)
  	}
  	sm->view.cw.rf_tx = false;
  	sm->cw_rf_key = false;
@@ -1190,7 +1585,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..365b89dfcd907ae409f6d0561f3f1266
  	changed(sm);
  }
  
-@@ -11659,6 +11735,13 @@ static void cw_tool_stop(radio_sm_t *sm, uint32_t now_ms)
+@@ -11659,6 +11742,13 @@ static void cw_tool_stop(radio_sm_t *sm, uint32_t now_ms)
  	cw_rf_stop(sm, now_ms);
  	cw_receive_stop(sm);
  	beep_morse_cancel();
@@ -1204,7 +1599,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..365b89dfcd907ae409f6d0561f3f1266
  	sm->view.cw.preview = false;
  	sm->view.cw.key_armed = false;
  	sm->view.cw.evidence = false;
-@@ -11693,7 +11776,7 @@ static void cw_tool_preview(radio_sm_t *sm, const char *text, uint8_t len)
+@@ -11693,7 +11783,7 @@ static void cw_tool_preview(radio_sm_t *sm, const char *text, uint8_t len)
  
  void radio_sm_cw_text(radio_sm_t *sm, const char *text, uint8_t len, uint32_t control)
  {
@@ -1213,7 +1608,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..365b89dfcd907ae409f6d0561f3f1266
  		return;
  #if CONFIG_MONITOR_SCAN
  	if (sm->monitor_session.owns_rx)
-@@ -11710,14 +11793,25 @@ void radio_sm_cw_text(radio_sm_t *sm, const char *text, uint8_t len, uint32_t co
+@@ -11710,14 +11800,25 @@ void radio_sm_cw_text(radio_sm_t *sm, const char *text, uint8_t len, uint32_t co
  
  // F2A: use the existing FM tone generator, with silent carrier in gaps.
  // This is not A1A and must never fall back to a live microphone.
@@ -1241,7 +1636,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..365b89dfcd907ae409f6d0561f3f1266
  	    reason != TXDENY_NONE) {
  		sm->view.cw.refused = true;
  		changed(sm);
-@@ -11743,19 +11837,180 @@ static void cw_rf_begin(radio_sm_t *sm, const char *text, uint8_t len, uint32_t
+@@ -11743,19 +11844,180 @@ static void cw_rf_begin(radio_sm_t *sm, const char *text, uint8_t len, uint32_t
  	const channel_t *ch = &sm->view.ch;
  	const subtone_t *access = sm->view.talkaround ? &ch->rx_tone : &ch->tx_tone;
  	if (!key_tx(sm, radio_tx_frequency(&sm->view), (radio_bw_t)ch->bw, sm->view.power, access) ||
@@ -1425,7 +1820,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..365b89dfcd907ae409f6d0561f3f1266
  static void data_tx_begin(radio_sm_t *sm, const char *text, uint8_t len, uint8_t mode, uint8_t preset, uint32_t now_ms)
  {
  	static const uint16_t rt_baud[5]  = { 45u,   45u,   45u,   50u,   100u };
-@@ -11822,7 +12077,7 @@ static void data_tx_begin(radio_sm_t *sm, const char *text, uint8_t len, uint8_t
+@@ -11822,7 +12084,7 @@ static void data_tx_begin(radio_sm_t *sm, const char *text, uint8_t len, uint8_t
  
  void radio_sm_cw_send_text(radio_sm_t *sm, const char *text, uint8_t len, uint32_t control, uint32_t now_ms)
  {
@@ -1434,7 +1829,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..365b89dfcd907ae409f6d0561f3f1266
  		return;
  	uint16_t tag = (uint16_t)(control >> 16);
  	if (tag == 1u || tag == 2u) {
-@@ -11835,8 +12090,33 @@ void radio_sm_cw_send_text(radio_sm_t *sm, const char *text, uint8_t len, uint32
+@@ -11835,8 +12097,33 @@ void radio_sm_cw_send_text(radio_sm_t *sm, const char *text, uint8_t len, uint32
  
  static void cw_tool_request(radio_sm_t *sm, uint32_t control, uint32_t now_ms)
  {
@@ -1469,7 +1864,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..365b89dfcd907ae409f6d0561f3f1266
  	cw_tool_config(sm, control);
  	sm->view.cw.refused = false;
  	sm->view.cw.tx_deny = TXDENY_NONE;
-@@ -11945,6 +12225,16 @@ static void cw_tool_request(radio_sm_t *sm, uint32_t control, uint32_t now_ms)
+@@ -11945,6 +12232,16 @@ static void cw_tool_request(radio_sm_t *sm, uint32_t control, uint32_t now_ms)
  		beep_morse_cancel();
  		sm->view.cw.preview = false;
  		break;
@@ -1486,7 +1881,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..365b89dfcd907ae409f6d0561f3f1266
  	case CW_SEND_CQ:
  		cw_rf_begin(sm, "CQ CQ", 5, now_ms);
  		break;
-@@ -12166,6 +12456,12 @@ static void cw_tool_tick(radio_sm_t *sm, uint32_t now_ms)
+@@ -12166,6 +12463,12 @@ static void cw_tool_tick(radio_sm_t *sm, uint32_t now_ms)
  				cw_rf_stop(sm, now_ms);
  			return;
  		}
@@ -1499,7 +1894,7 @@ index d85bf94a9b082f788c039195219121d9cab20701..365b89dfcd907ae409f6d0561f3f1266
  		bool key = morse_poll(&sm->cw_rf, now_ms);
  		if (key != sm->cw_rf_key) {
  			if (!board.radio->tx_tone_key(key)) {
-@@ -12180,12 +12476,28 @@ static void cw_tool_tick(radio_sm_t *sm, uint32_t now_ms)
+@@ -12180,12 +12483,28 @@ static void cw_tool_tick(radio_sm_t *sm, uint32_t now_ms)
  			cw_rf_stop(sm, now_ms);
  		return;
  	}
@@ -1528,17 +1923,31 @@ index d85bf94a9b082f788c039195219121d9cab20701..365b89dfcd907ae409f6d0561f3f1266
  	if (sm->view.cw.preview && !beep_morse_busy()) {
  		sm->view.cw.preview = false;
  		changed(sm);
+@@ -13939,6 +14258,10 @@ static void sfr_rpt_tick(radio_sm_t *sm, uint32_t now_ms)
+ 
+ void radio_sm_tick(radio_sm_t *sm, uint32_t now_ms)
+ {
++#if CONFIG_PC_RX
++	if (pc_rx_on)
++		pc_rx_tick(sm, now_ms);
++#endif
+ #if CONFIG_MONITOR_SCAN
+ 	if (sm->monitor_session.owns_rx) {
+ 		monitor_tick(sm, now_ms);
 diff --git a/core/radio/radio_sm.h b/core/radio/radio_sm.h
-index f31759b56986d967e6ca11ab31ab15b5ce3e3e8e..6a460c413ff564d29d4b0cf6b3270ce002b479dc 100644
+index f31759b56986d967e6ca11ab31ab15b5ce3e3e8e..b4911a7a6f2e6e5b160fcf2effb7aa72115ffa1a 100644
 --- a/core/radio/radio_sm.h
 +++ b/core/radio/radio_sm.h
-@@ -357,6 +357,24 @@ typedef struct {
+@@ -357,6 +357,27 @@ typedef struct {
  	struct mc_session monitor_session;
  	freq_copy_t freq_copy;
  	rf_capture_t monitor_spectrum;
 +	uint32_t hop_since, hop_rand;	// broadcast hopper: tuned or first heard at
 +	uint32_t sweep_id;		// band sweep: the tuning measured last
 +	uint8_t sweep_held;		// measurements not published yet
++#if CONFIG_PC_RX
++	bool pc_rx_capture;		// the received sound goes to a computer (pc_rx.h)
++#endif
 +	uint8_t hunt;			// Signal hunter: RADIO_HUNT_*
 +	int16_t hunt_dbm;		// the strongest reading since hunt_since
 +	bool hunt_open;
@@ -1557,7 +1966,7 @@ index f31759b56986d967e6ca11ab31ab15b5ce3e3e8e..6a460c413ff564d29d4b0cf6b3270ce0
  	channel_t monitor_saved_ch;
  	uint32_t monitor_probe_ms, monitor_clock;
  	uint32_t monitor_hold_clear_ms;
-@@ -718,6 +736,9 @@ typedef struct {
+@@ -718,6 +739,9 @@ typedef struct {
  	uint32_t cw_rf_start_ms;
  	bool cw_rf_key;
  	uint8_t data_tx_mode;
@@ -2384,10 +2793,10 @@ index 65ba1b5938c55f1de998dadd93238b8d5acf018a..f755645a80a01600fafb312673ef8300
  // Save now if anything changed; true when nothing is left unsaved
 diff --git a/core/ui/explorer_ui.inc b/core/ui/explorer_ui.inc
 new file mode 100644
-index 0000000000000000000000000000000000000000..19bfe2ab486742c41c6c2d4de967f9c688247dd6
+index 0000000000000000000000000000000000000000..3ad3ee7fa00ab136c1e6d3b9cea68094ca93b27a
 --- /dev/null
 +++ b/core/ui/explorer_ui.inc
-@@ -0,0 +1,1711 @@
+@@ -0,0 +1,1721 @@
 +/* SPDX-License-Identifier: GPL-3.0-or-later */
 +/* Copyright (c) 2026 Tyrell */
 +/* Explorer tools: Band waterfall, Night watch, Spirit box, Signal hunter and Smart scan. Those are receive only: the radio's monitor session blocks every
@@ -2515,6 +2924,9 @@ index 0000000000000000000000000000000000000000..19bfe2ab486742c41c6c2d4de967f9c6
 +		ui_toast("Radio busy: try again");
 +		return false;
 +	}
++#if CONFIG_PC_RX
++	pc_rx_on = false;		// the radio in hand comes before the computer
++#endif
 +	ex_band = band;
 +	ex_on = b;
 +	if (ex_open == EX_WATERFALL || ex_open == EX_SMART)
@@ -4069,6 +4481,13 @@ index 0000000000000000000000000000000000000000..19bfe2ab486742c41c6c2d4de967f9c6
 +__attribute__((noinline)) void ui_explorer_tick(const radio_view_t *v, uint32_t now_ms)
 +{
 +	const radio_monitor_view_t *m = &v->monitor_scan;
++#if CONFIG_PC_RX
++	static bool pc;
++	if (pc != pc_rx_on) {
++		pc = !pc;
++		ui_toast(pc ? "PC receiver: TX locked" : "PC receiver off");
++	}
++#endif
 +	nw_tick(m, now_ms);
 +	dy_tick(now_ms);
 +	sp_tick(now_ms);
@@ -4632,10 +5051,20 @@ index 3f58dc567d688518be317057f9922680588b6aa5..4f51b8371d7e4de9526b4b08e269328a
  	if (soft_off && view->hotspot)
  		soft_off_exit();	// the host started hotspot mode: wake, the receiver has to work
 diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
-index 6c2e6939f9dcd1b6bc68fda785d9fe94bb55f060..3458c5d261f6a553139ccafcf436a5e92b8e2ba4 100644
+index 6c2e6939f9dcd1b6bc68fda785d9fe94bb55f060..6262194eb86b5db4c7e477ea3fc53417cec5ef13 100644
 --- a/core/ui/ui_menus.c
 +++ b/core/ui/ui_menus.c
-@@ -6663,9 +6663,7 @@ static void splash_preview_draw(void)
+@@ -8,6 +8,9 @@
+ #include <stddef.h>
+ #include <string.h>
+ #include "board.h"
++#if CONFIG_PC_RX
++#include "radio/pc_rx.h"
++#endif
+ #include "ui_nav.h"
+ #include "ui_svc.h"
+ #include "ui_svc_aprs.h"
+@@ -6663,9 +6666,7 @@ static void splash_preview_draw(void)
  		ui_draw_home(v, &ui_st);
  		return;
  	}
@@ -4646,7 +5075,7 @@ index 6c2e6939f9dcd1b6bc68fda785d9fe94bb55f060..3458c5d261f6a553139ccafcf436a5e9
  }
  
  static const ui_scr_def_t splash_preview_screen = {
-@@ -7163,7 +7161,7 @@ static uint16_t about_max;	// the largest first line (from the last draw)
+@@ -7163,7 +7164,7 @@ static uint16_t about_max;	// the largest first line (from the last draw)
  
  // The text's bytes: the two lists make generated, this build's font lines, and 296 for the rest (the version lines,
  // the labels, and 35 for a translation's longer ones). A fixed size cut the last lines off where the lists are long
@@ -4655,7 +5084,7 @@ index 6c2e6939f9dcd1b6bc68fda785d9fe94bb55f060..3458c5d261f6a553139ccafcf436a5e9
  
  static const char *about_text(void)
  {
-@@ -7180,7 +7178,7 @@ static const char *about_text(void)
+@@ -7180,7 +7181,7 @@ static const char *about_text(void)
  	// wider than the display and the release wrapped without its label. A release: its name, then the commit it was
  	// built from; any other build: the commit alone
  	sb_str(&b, TR(ABOUT_BODY_FIRMWARE, "Firmware: "));
@@ -4664,7 +5093,7 @@ index 6c2e6939f9dcd1b6bc68fda785d9fe94bb55f060..3458c5d261f6a553139ccafcf436a5e9
  	if (RFOUNDRY_RELEASE[0] != '\0') {
  		sb_str(&b, TR(ABOUT_BODY_RELEASE, "Release: "));
  		sb_str(&b, RFOUNDRY_RELEASE);
-@@ -7200,7 +7198,7 @@ static const char *about_text(void)
+@@ -7200,7 +7201,7 @@ static const char *about_text(void)
  	sb_str(&b, board.name);
  	sb_chr(&b, '\n');
  	sb_str(&b, TR(ABOUT_BODY_LICENSE, "License: "));
@@ -4673,7 +5102,7 @@ index 6c2e6939f9dcd1b6bc68fda785d9fe94bb55f060..3458c5d261f6a553139ccafcf436a5e9
  	// The authors (the copyright line above) are everyone who has contributed: too many to list here, so the page
  	// names the maintainers (AUTHORS) and says where the contributors are listed. One maintainer per line, in AUTHORS
  	// order: a comma-joined list wraps mid-name on every display
-@@ -9231,6 +9229,7 @@ static void monitor_leave(void)
+@@ -9231,6 +9232,7 @@ static void monitor_leave(void)
  }
  
  #include "rf_waterfall.inc"
@@ -4681,7 +5110,7 @@ index 6c2e6939f9dcd1b6bc68fda785d9fe94bb55f060..3458c5d261f6a553139ccafcf436a5e9
  
  static const ui_scr_def_t monitor_scan_screen = {
  	.name = "monitor-scan", .flags = SF_LIST | SF_FIELD, .prefix = TRN(MSCAN_TITLE, "Frequency Scan"),
-@@ -9376,6 +9375,10 @@ bool ui_morse_tx_confirm(uint8_t screen, uint16_t focus)
+@@ -9376,6 +9378,10 @@ bool ui_morse_tx_confirm(uint8_t screen, uint16_t focus)
  {
  	if (screen == SCR_DATA_KB && data_kb_send_focused())
  		return true;
@@ -4692,7 +5121,7 @@ index 6c2e6939f9dcd1b6bc68fda785d9fe94bb55f060..3458c5d261f6a553139ccafcf436a5e9
  	if (screen == SCR_MESSAGE_TEXT && (text_done == morse_send_text || text_done == rtty_send_text || text_done == psk_send_text))
  		return true;
  #if CONFIG_CHANNEL_EDIT
-@@ -10044,8 +10047,11 @@ static const ui_scr_def_t paging_numeric_screen={
+@@ -10044,8 +10050,11 @@ static const ui_scr_def_t paging_numeric_screen={
      .name="paging_numeric",.flags=SF_FIELD,.draw=paging_numeric_draw,
      .key=paging_numeric_key,.enter=paging_numeric_enter,.leave=data_rx_stop,
  };
@@ -4705,7 +5134,17 @@ index 6c2e6939f9dcd1b6bc68fda785d9fe94bb55f060..3458c5d261f6a553139ccafcf436a5e9
  static uint8_t wf_lut_b0[320], wf_lut_f[320];
  static int wf_lut_w;
  static uint8_t audio_next, audio_count, audio_seq, audio_epoch, spec_decay;
-@@ -10461,14 +10467,48 @@ static void pc_signal_select(uint16_t row, bool hold)
+@@ -10235,6 +10244,9 @@ bool ui_home_wf_active(void)
+     }
+     const radio_view_t *v = ui_view();
+     if (!home_wf_on || v == NULL) return false;
++#if CONFIG_PC_RX
++    if (pc_rx_on) return false;     // a computer wants the receiver: let go of the sound
++#endif
+     bool held = v->scan && (v->scan_phase == SCAN_PH_HOLD || v->scan_phase == SCAN_PH_PAUSED);
+     return (held || (!v->scan && !ui_st.dual.on)) && !v->bcast &&
+            !v->am_unavailable && v->ch.mode == RADIO_MODE_FM && !v->hotspot &&
+@@ -10461,14 +10473,48 @@ static void pc_signal_select(uint16_t row, bool hold)
      else if (row == signal_tools_count()) ui_push(SCR_APRS_SONDE, 0);
  }
  #endif
@@ -4759,7 +5198,7 @@ index 6c2e6939f9dcd1b6bc68fda785d9fe94bb55f060..3458c5d261f6a553139ccafcf436a5e9
  };
  #endif
  
-@@ -13176,6 +13216,16 @@ const ui_scr_def_t *const ui_scr[SCR_COUNT] = {
+@@ -13176,6 +13222,16 @@ const ui_scr_def_t *const ui_scr[SCR_COUNT] = {
  #if CONFIG_MONITOR_SCAN
  	[SCR_MONITOR_SCAN] = &monitor_scan_screen,
  	[SCR_RF_WATERFALL] = &rf_waterfall_screen,
@@ -5147,6 +5586,47 @@ index fd5df652e2157fae2118e09180410d07b7b33f5e..5def421cd9f1dd0840d5526a5f04e440
  WEAK bool ui_svc_setting_set(uint8_t id, int32_t value) { return ui_svc_ram_set(id, value); }
 +WEAK void settings_smart_changed(uint32_t now_ms) { (void)now_ms; }
 +WEAK uint8_t ui_backlight(void) { return 100; }
+diff --git a/docs/spec/debuglink.md b/docs/spec/debuglink.md
+index 773ed74477ebe1c3304f16cc802ac1bddfbe9efe..c7468bb494ab159b205ceb4ab24d4af78e6b53c4 100644
+--- a/docs/spec/debuglink.md
++++ b/docs/spec/debuglink.md
+@@ -117,6 +117,7 @@ All multi-byte numbers are little endian. Text is ASCII, lines end with `\n`.
+ | `0x22` | T3 | operation u8 + arguments (3.26); `CONFIG_DMR_TRUNK` builds, else status 4 | none |
+ | `0x23` | CPKV | operation u8, key u16 + arguments (3.27); builds with the DMR data core or Tier III trunking, else status 4 | GET: the value (3.27) |
+ | `0x24` | AIR | operation u8 + arguments (3.28); `CONFIG_AIR_RAW` builds, else status 1 | samples, receive chunks, the session's fit, or none (3.28) |
++| `0x27` | PC_RX | operation u8 + arguments (3.31); `CONFIG_PC_RX` builds, else status 1 | levels and sound, or none (3.31) |
+ 
+ If the owner enabled and closed the programming lock, VERSION includes `programming_locked=1`.
+ PING and VERSION still work; other commands return REFUSED, including raw reads, key injection and
+@@ -1031,6 +1032,28 @@ the core for TX off; the core's own time-out and max_ms end it otherwise. Nothin
+ `rfoundry_debug.py air status`, `air tap --seconds S --out F.raw [--bits 8]`, `air open --profile p25`,
+ `air rx --seconds S --out F.jsonl`, `air tx --syms F`, `air close`.
+ 
++### 3.31 PC_RX
++
++The receiver for a computer (`core/debuglink/debuglink_pc_rx.c`, `CONFIG_PC_RX`): the band sweep's levels and the received
++sound. It is not a wideband receiver: the radio measures one frequency after another, and the sound is demodulated.
++
++| Operation | Arguments | Reply | Does |
++|---|---|---|---|
++| 1 START | lo Hz u32, hi Hz u32, step Hz u32 | none | Take the receiver and sweep. BUSY: ask again; a tool open on the radio keeps it busy |
++| 2 LISTEN | position u16, speaker u8 | none | Stay on lo + position x step and send its sound; speaker 1: the radio plays it too |
++| 3 SWEEP | none | none | Sweep on |
++| 4 STOP | none | none | Give the radio back |
++| 5 READ | levels known u32 | below | What is new. Ask at least every 200 ms while listening |
++
++READ's reply: flags u8 (1 the computer has the receiver, 2 it runs, 4 listening, 8 AM, 16 on the broadcast receiver, whose
++sound stays on the radio), current Hz u32, lo u32, step u32, dBm i16, levels so far u32, count u8, then count levels
++(position u15 with bit 15 set when the squelch would open, dBm i8), sound blocks u8, then the blocks. A block is
++128 samples at 8 kHz: predicted i16, step index u8, number u8, 64 bytes of IMA ADPCM, low nibble first. The radio keeps
++the last 32 levels and 15 blocks.
++
++The transmitter is blocked while the receiver is taken. When the host doesn't ask for 5 s, or the user opens a sweep on
++the radio, the radio takes its receiver back and flag 1 goes off.
++
+ ## 4. Safety
+ 
+ - PTT: a firmware time-out on every injected PTT (10 s maximum); the host tool refuses longer holds; the radio
 diff --git a/hal/hal_afsk.h b/hal/hal_afsk.h
 index 140ac0447c77aab7dc4676292b47a41f201eff71..1faf564ae99ca1d444d6ac78749292a1c0aeffdf 100644
 --- a/hal/hal_afsk.h
@@ -5266,7 +5746,7 @@ index 55fce4d9e965ea6d047a1b6e9e6a6191f0186b17..94f6420ebb1a43cf03856e778f03a6fe
  #if (CONFIG_APRS_RX || CONFIG_CW) && CONFIG_DMR
  	.rx_rate_hz = HRC7000_FM_RX_RATE,
 diff --git a/tests/host/Makefile b/tests/host/Makefile
-index 5a0e24baa8fb0e42988eb48740acf970964a270e..82a3ace52fb712ac00e9b4c528296f35476333dc 100644
+index 5a0e24baa8fb0e42988eb48740acf970964a270e..1c56613c0a4b4dd7af4ddd539dc4501d8830b75c 100644
 --- a/tests/host/Makefile
 +++ b/tests/host/Makefile
 @@ -374,7 +374,7 @@ T3RADIO := $(CORE)/radio/radio_trunk.c $(CORE)/radio/radio_trunk_cp.c $(CORE)/co
@@ -5278,6 +5758,24 @@ index 5a0e24baa8fb0e42988eb48740acf970964a270e..82a3ace52fb712ac00e9b4c528296f35
             $(CORE)/radio/vibe.c $(CORE)/radio/mic_gain.c $(CORE)/radio/ref_trim.c $(CORE)/radio/pa_keyup.c $(CORE)/codeplug/codeplug_talk.c $(CORE)/codeplug/zone_shift.c \
             $(CORE)/codeplug/zone_settle.c \
             $(CORE)/radio/radio_sfr.c $(CORE)/radio/radio_cwid.c $(CORE)/radio/tx_limit.c $(T3RADIO)
+@@ -405,7 +405,7 @@ radioCoreTestMonitor: $(RCORE) $(wildcard $(CORE)/radio/*.h) $(wildcard $(CORE)/
+ endif
+ 
+ TESTS += radioCoreTestCw
+-RCCW := $(RCORE) $(CORE)/radio/cw_rx.c $(CORE)/radio/cw_audio.c
++RCCW := $(RCORE) $(CORE)/radio/cw_rx.c $(CORE)/radio/cw_audio.c $(CORE)/radio/pc_rx.c $(CORE)/debuglink/debuglink_pc_rx.c
+ radioCoreTestCw: $(RCCW) $(wildcard $(CORE)/radio/*.h) $(wildcard $(CORE)/dmr/call/*.h) $(CORE)/ui/ui_svc.h
+ 	$(CC) $(CFLAGS) $(CORE_HAL) -I. -DDMR_RX_TRACE=0 -DCONFIG_DMR_IP_GATEWAY=0 -DCONFIG_SFR=1 -DCONFIG_APRS=0 \
+ 		-DCONFIG_CW=1 -o $@ $(RCCW) -lm
+@@ -413,7 +413,7 @@ radioCoreTestCw: $(RCCW) $(wildcard $(CORE)/radio/*.h) $(wildcard $(CORE)/dmr/ca
+ TESTS += radioCoreTestMonitorCw
+ radioCoreTestMonitorCw: $(RCCW) $(wildcard $(CORE)/radio/*.h) $(wildcard $(CORE)/dmr/call/*.h) $(CORE)/ui/ui_svc.h
+ 	$(CC) $(CFLAGS) $(CORE_HAL) -I. -DDMR_RX_TRACE=0 -DCONFIG_DMR_IP_GATEWAY=0 -DCONFIG_SFR=1 -DCONFIG_APRS=0 \
+-		-DCONFIG_MONITOR_SCAN=1 -DCONFIG_CW=1 -o $@ $(RCCW) -lm
++		-DCONFIG_MONITOR_SCAN=1 -DCONFIG_CW=1 -DCONFIG_PC_RX=1 -o $@ $(RCCW) -lm
+ 
+ # Demodulated FM tone detection and character timing, independent of the radio task and PCM batching.
+ TESTS += cwAudioTest
 @@ -893,7 +893,7 @@ UIAPP   := $(UI) $(CORE)/ui/ui_app.c $(CORE)/ui/ui_menus.c $(CORE)/ui/ui_find.c
             $(CORE)/radio/radio_bcast.c sim/ui_sim.c sim/ui_png.c
  # The About page's data header, as the firmware build makes it (tools/gen_about.py; the STM32F4 list stands in)
@@ -5292,11 +5790,11 @@ index 5a0e24baa8fb0e42988eb48740acf970964a270e..82a3ace52fb712ac00e9b4c528296f35
  
  # Explicit target: built after the optional radio API patches are loaded, without RF hardware.
 +uiExplorerTest: uiExplorerTest.c $(UIDEPS) $(CORE)/ui/explorer_ui.inc $(CORE)/ui/globe_ui.inc
-+	$(CC) $(UIFLAGS) -DCONFIG_SATELLITE_TLE=1 -DCONFIG_DEBUGLINK=1 -DCONFIG_RTC=1 -DCONFIG_MONITOR_SCAN=1 -DCONFIG_CW=1 -DCONFIG_P25=1 -DCONFIG_NXDN=1 -DCONFIG_YSF=1 \
-+		-o $@ uiExplorerTest.c $(UIAPP) -lz -lm
++	$(CC) $(UIFLAGS) -DCONFIG_PC_RX=1 -DCONFIG_SATELLITE_TLE=1 -DCONFIG_DEBUGLINK=1 -DCONFIG_RTC=1 -DCONFIG_MONITOR_SCAN=1 -DCONFIG_CW=1 -DCONFIG_P25=1 -DCONFIG_NXDN=1 -DCONFIG_YSF=1 \
++		-o $@ uiExplorerTest.c $(CORE)/radio/pc_rx.c $(UIAPP) -lz -lm
 +uiExplorerTestCat: uiExplorerTest.c $(UIDEPS) $(CORE)/ui/explorer_ui.inc $(CORE)/ui/globe_ui.inc
-+	$(CC) $(UIFLAGS) -DCONFIG_SATELLITE_TLE=1 -DCONFIG_DEBUGLINK=1 -DCONFIG_RTC=1 -DCONFIG_UI_KAWAII=1 -DCONFIG_FONT_AA=1 -DCONFIG_FONT_BIG=1 -DCONFIG_RSSI_GRAPH=1 -DCONFIG_MONITOR_SCAN=1 -DCONFIG_CW=1 -DCONFIG_P25=1 -DCONFIG_NXDN=1 -DCONFIG_YSF=1 \
-+		-o $@ uiExplorerTest.c $(UIAPP) -lz -lm
++	$(CC) $(UIFLAGS) -DCONFIG_PC_RX=1 -DCONFIG_SATELLITE_TLE=1 -DCONFIG_DEBUGLINK=1 -DCONFIG_RTC=1 -DCONFIG_UI_KAWAII=1 -DCONFIG_FONT_AA=1 -DCONFIG_FONT_BIG=1 -DCONFIG_RSSI_GRAPH=1 -DCONFIG_MONITOR_SCAN=1 -DCONFIG_CW=1 -DCONFIG_P25=1 -DCONFIG_NXDN=1 -DCONFIG_YSF=1 \
++		-o $@ uiExplorerTest.c $(CORE)/radio/pc_rx.c $(UIAPP) -lz -lm
  uiSignalToolsTest: UIFLAGS += -DCONFIG_DTMF_MEMORY=1
  uiSignalToolsTest: uiSignalToolsTest.c $(UIDEPS)
  	$(CC) $(UIFLAGS) -DCONFIG_MONITOR_SCAN=1 -DCONFIG_CW=1 -DCONFIG_P25=1 -DCONFIG_NXDN=1 -DCONFIG_YSF=1 \
@@ -5335,7 +5833,7 @@ index 93f8d79c952e96e41dd836dbbaef71a43ad0e41e..8f31307a569a343c8435348501fd9622
      CHECK(sends == before);
  
 diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
-index ed5699842d9b5c6467c59744620b093182138fae..9d71e01b94a56e322a6e9fcc0a68630af517c9b1 100644
+index ed5699842d9b5c6467c59744620b093182138fae..2b47a9c82cb5d274f53f3e54de694b0b424334df 100644
 --- a/tests/host/radioCoreTest.c
 +++ b/tests/host/radioCoreTest.c
 @@ -11,6 +11,7 @@
@@ -5366,7 +5864,7 @@ index ed5699842d9b5c6467c59744620b093182138fae..9d71e01b94a56e322a6e9fcc0a68630a
  #if (CONFIG_CW && !CONFIG_APRS) || (CONFIG_APRS_AFSK && CONFIG_APRS_DMR && CONFIG_P25 && CONFIG_NXDN && CONFIG_YSF)
  	.tx_start = afsk_tx_start, .tx_busy = afsk_tx_busy, .tx_stop = afsk_tx_stop,
  #endif
-@@ -15144,6 +15157,271 @@ static void test_centered_rf(void)
+@@ -15144,6 +15157,438 @@ static void test_centered_rf(void)
      CHECK(!scan_hw_rx_only && hw.rx_hz==center && !sm.view.monitor_scan.spectrum_only);
  }
  
@@ -5484,6 +5982,173 @@ index ed5699842d9b5c6467c59744620b093182138fae..9d71e01b94a56e322a6e9fcc0a68630a
 +	cfg.hop_ms = 200;
 +	CHECK(!radio_sm_monitor_start(&sm, &cfg, now) && !scan_hw_rx_only);
 +}
++
++#if CONFIG_PC_RX
++#include "radio/pc_rx.h"
++#include "debuglink/debuglink_proto.h"
++#include "debuglink/debuglink.h"
++#include "hostlink/hostlink_view.h"
++radio_view_t hostlink_view;
++bool radio_req_monitor_band(uint32_t lo, uint32_t hi, uint32_t step, int16_t threshold, uint16_t hop_ms, uint8_t flags)
++{
++	struct mc_cfg cfg = { .lo = lo, .hi = hi, .step = step, .threshold = threshold, .filter = MC_ANALOG,
++		.spectrum_only = true, .band = true, .hop_ms = hop_ms, .hop_flags = flags };
++	return radio_sm_monitor_start(&sm, &cfg, now);
++}
++void radio_req_monitor_hunt(uint16_t at, uint8_t sound)
++{
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_LISTEN | ((int32_t)at << 8) | ((int32_t)sound << 24));
++}
++
++static uint8_t pc_out[1024];
++static size_t pc_op(uint8_t op, uint32_t a, uint32_t b, uint32_t c, uint16_t len)
++{
++	uint8_t q[13] = { op };
++	memcpy(q + 1, &a, 4);
++	memcpy(q + 5, &b, 4);
++	memcpy(q + 9, &c, 4);
++	memset(pc_out, 0xEE, sizeof pc_out);
++	return debuglink_cmd_pc_rx(q, len, pc_out, 900);
++}
++static uint32_t pc_u32(unsigned i) { uint32_t v; memcpy(&v, pc_out + i, 4); return v; }
++
++static const uint16_t pc_steps[89] = { 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
++	73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658,
++	724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428,
++	4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623,
++	27086, 29794, 32767 };
++// A decoder written from the IMA standard, not from the encoder
++static double pc_error, pc_power;
++static uint32_t pc_heard;
++static uint8_t pc_seq;
++static int16_t pc_tone(uint32_t i) { return (int16_t)(9000 * sin(2 * 3.14159265358979 * 700 * i / 8000)); }
++static void pc_decode(const uint8_t *b)
++{
++	int16_t p;
++	memcpy(&p, b, 2);
++	int predicted = p, index = b[2];
++	CHECK((uint8_t)(b[3] - pc_seq) <= 1);
++	pc_seq = b[3];
++	for (unsigned i = 0; i < 128; ++i) {
++		int code = b[4 + i / 2] >> (i & 1 ? 4 : 0) & 15, s = pc_steps[index];
++		int d = s / 8 + (code & 4 ? s : 0) + (code & 2 ? s / 2 : 0) + (code & 1 ? s / 4 : 0);
++		predicted += code & 8 ? -d : d;
++		predicted = predicted > 32767 ? 32767 : predicted < -32768 ? -32768 : predicted;
++		index += (code & 7) < 4 ? -1 : ((code & 7) - 3) * 2;
++		index = index < 0 ? 0 : index > 88 ? 88 : index;
++		if (pc_heard > 256) {
++			double e = predicted - pc_tone(pc_heard);
++			pc_error += e * e;
++			pc_power += (double)pc_tone(pc_heard) * pc_tone(pc_heard);
++		}
++		pc_heard++;
++	}
++}
++
++static void test_pc_rx(void)
++{
++	setup_codeplug(); start();
++	uint32_t saved = hw.rx_hz, seen = 0, feed = 0;
++	const radio_monitor_view_t *v = &sm.view.monitor_scan;
++	hw.st.noise = 255; hw.st.rssi_dbm = -112;
++	// Nothing happens before START, nor for a wrong request
++	CHECK(pc_op(DL_PC_RX_OP_LISTEN, 5, 0, 0, 4) == 1 && pc_out[0] == DL_ST_BAD_ARG);
++	CHECK(pc_op(DL_PC_RX_OP_START, 1000000, 2000000, 12500, 13) == 1 && pc_out[0] == DL_ST_BAD_ARG && !pc_rx_on);
++	CHECK(debuglink_cmd_pc_rx(pc_out + 500, 0, pc_out, 900) == 1 && pc_out[0] == DL_ST_BAD_ARG);
++	CHECK(pc_op(DL_PC_RX_OP_READ, 0, 0, 0, 5) == 22 && !(pc_out[1] & 7));
++	// A tool of the radio's own keeps the receiver
++	CHECK(radio_req_monitor_band(144000000, 146000000, 12500, -110, 0, 0));
++	CHECK(pc_op(DL_PC_RX_OP_START, 144000000, 146000000, 12500, 13) == 1 && pc_out[0] == DL_ST_BUSY && !pc_rx_on);
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_STOP);
++	// Sweep: every level arrives once, in order, although a reply holds 32 at most
++	CHECK(pc_op(DL_PC_RX_OP_START, 144000000, 146000000, 12500, 13) == 1 && pc_out[0] == DL_ST_OK && pc_rx_on);
++	seen = v->sweep_base;
++	unsigned got = 0, next = 0;
++	for (unsigned t = 0; t < 12000; t += 200) {
++		run(200);
++		size_t n = pc_op(DL_PC_RX_OP_READ, seen, 0, 0, 5);
++		CHECK(pc_out[0] == DL_ST_OK && (pc_out[1] & 7) == (DL_PC_RX_ON | DL_PC_RX_RUNS));
++		CHECK(pc_u32(6) == 144000000 && pc_u32(10) == 12500 && n == 22u + 3u * pc_out[20]);
++		CHECK(pc_u32(16) - seen == pc_out[20]);
++		seen = pc_u32(16);
++		for (unsigned i = 0; i < pc_out[20]; ++i, ++got, next = (next + 1) % 161)
++			CHECK((unsigned)(pc_out[21 + 3 * i] | pc_out[22 + 3 * i] << 8) == next && (int8_t)pc_out[23 + 3 * i] == -112);
++	}
++	CHECK(got > 200);
++	CHECK(pc_op(DL_PC_RX_OP_READ, seen + 5000, 0, 0, 5) > 22 && pc_out[20] <= 32);	// a number from another time
++	req(RREQ_PTT, 1); run(100); req(RREQ_PTT, 0);
++	CHECK(!hw.keyed && hw.tx_calls == 0);
++	// Listen: quiet on the radio, all of the sound on the cable
++	const char *file = getenv("PC_RX_DUMP");
++	FILE *dump = file ? fopen(file, "wb") : NULL;
++	unsigned starts = fm_starts, stops = fm_stops;
++	hw.st.noise = 0; hw.st.rssi_dbm = -70;
++	CHECK(pc_op(DL_PC_RX_OP_LISTEN, 100, 0, 0, 4) == 1 && pc_out[0] == DL_ST_OK);
++	CHECK(hw.rx_hz == 145250000 && !hw.audio && v->manual_audio);
++	run(50);
++	CHECK(fm_capture && fm_starts == starts + 1);
++	pc_seq = 255;
++	for (unsigned t = 0; t < 300; ++t) {	// 32 ms halves, read every 64 ms
++		if (fm_pos == fm_count) {
++			for (fm_count = 0; fm_count < 256; ++fm_count)
++				fm_samples[fm_count] = pc_tone(feed++);
++			fm_pos = 0;
++		}
++		run(32);
++		if (t & 1) {
++			uint16_t n = (uint16_t)pc_op(DL_PC_RX_OP_READ, seen, 0, 0, 5);
++			CHECK(n <= 900 && (pc_out[1] & DL_PC_RX_LISTENS));
++			if (dump) {	// whole replies, for the page's own test
++				fwrite(&n, 2, 1, dump);
++				fwrite(pc_out, 1, n, dump);
++			}
++			seen = pc_u32(16);
++			unsigned at = 21 + 3u * pc_out[20];
++			CHECK(pc_out[at] > 0);
++			for (unsigned i = 0; i < pc_out[at]; ++i)
++				pc_decode(pc_out + at + 1 + 68 * i);
++		}
++	}
++	if (dump)
++		fclose(dump);
++	printf("pc_rx: %u samples, %.1f dB\n", (unsigned)pc_heard, 10 * log10(pc_power / pc_error));
++	CHECK(pc_heard > 70000 && pc_power / pc_error > 316);	// 25 dB: IMA ADPCM gives 26 here
++	int16_t dbm;
++	memcpy(&dbm, pc_out + 14, 2);
++	CHECK(dbm == -70);
++	// The speaker as well, without a break; then another frequency: the capture starts again
++	pc_op(DL_PC_RX_OP_LISTEN, 100 | 1u << 16, 0, 0, 4);
++	CHECK(hw.audio && fm_starts == starts + 1);
++	pc_op(DL_PC_RX_OP_LISTEN, 101, 0, 0, 4);
++	CHECK(!hw.audio && !fm_capture && fm_stops == stops + 1 && hw.rx_hz == 145262500);
++	run(50);
++	CHECK(fm_capture);
++	pc_op(DL_PC_RX_OP_SWEEP, 0, 0, 0, 1);
++	CHECK(!fm_capture && !v->manual_audio);
++	// Another band while listening
++	pc_op(DL_PC_RX_OP_LISTEN, 3, 0, 0, 4); run(50);
++	CHECK(fm_capture);
++	CHECK(pc_op(DL_PC_RX_OP_START, 446006250, 446193750, 12500, 13) == 1 && pc_out[0] == DL_ST_OK && !fm_capture);
++	// The cable is pulled: after 5 s the radio is as before
++	pc_op(DL_PC_RX_OP_LISTEN, 3, 0, 0, 4);
++	run(4900);
++	CHECK(pc_rx_on && fm_capture);
++	run(300);
++	CHECK(!pc_rx_on && !fm_capture && hw.rx_hz == saved && !scan_hw_rx_only && !v->band);
++	// Told to stop
++	pc_op(DL_PC_RX_OP_START, 446006250, 446193750, 12500, 13);
++	pc_op(DL_PC_RX_OP_LISTEN, 3, 0, 0, 4); run(50);
++	pc_op(DL_PC_RX_OP_STOP, 0, 0, 0, 1);
++	CHECK(pc_out[0] == DL_ST_OK && !pc_rx_on && !fm_capture && hw.rx_hz == saved && !scan_hw_rx_only);
++	// Taken over on the radio (explorer_ui.inc): asking does not keep it
++	pc_op(DL_PC_RX_OP_START, 446006250, 446193750, 12500, 13);
++	pc_rx_on = false;
++	pc_op(DL_PC_RX_OP_READ, 0, 0, 0, 5);
++	CHECK(!(pc_out[1] & DL_PC_RX_ON) && (pc_out[1] & DL_PC_RX_RUNS));
++	req(RREQ_MONITOR_SCAN, RADIO_MONITOR_STOP);
++	CHECK(hw.rx_hz == saved && hw.tx_calls == 0);
++}
++#endif
 +
 +// Smart scan on a made-up band: up to four signals that come and go, each spilling into its neighbors
 +static struct { uint32_t hz; int dbm; bool on; } smart_air[4];
@@ -5638,7 +6303,7 @@ index ed5699842d9b5c6467c59744620b093182138fae..9d71e01b94a56e322a6e9fcc0a68630a
  static void test_monitor_scan(void)
  {
  	setup_codeplug();
-@@ -15797,6 +16075,279 @@ static void test_cw_rf(void)
+@@ -15797,6 +16242,279 @@ static void test_cw_rf(void)
  }
  #endif
  
@@ -5918,7 +6583,7 @@ index ed5699842d9b5c6467c59744620b093182138fae..9d71e01b94a56e322a6e9fcc0a68630a
  #if CONFIG_MONITOR_SCAN && (CONFIG_P25 || CONFIG_NXDN || CONFIG_M17 || CONFIG_DSTAR)
  static bool monitor_profile(uint8_t mode, uint8_t variant)
  {
-@@ -15896,6 +16447,10 @@ int main(int argc, char **argv)
+@@ -15896,6 +16614,10 @@ int main(int argc, char **argv)
  	test_signal_data_tx();
  #endif
  	test_cw_rf();
@@ -5929,11 +6594,14 @@ index ed5699842d9b5c6467c59744620b093182138fae..9d71e01b94a56e322a6e9fcc0a68630a
  #endif
  #if (CONFIG_P25 && CONFIG_NXDN && CONFIG_YSF) || CONFIG_M17 || CONFIG_DSTAR
  	if (argc == 2)
-@@ -15909,6 +16464,8 @@ int main(int argc, char **argv)
+@@ -15909,6 +16631,11 @@ int main(int argc, char **argv)
  #if CONFIG_MONITOR_SCAN
  	test_monitor_scan();
  	test_fast_waterfall();
 +	test_explorer();
++#if CONFIG_PC_RX
++	test_pc_rx();
++#endif
 +	test_smart_scan();
  	test_centered_rf();
  	test_monitor_repeater_voice_without_lc(SCAN_OFF, false);
@@ -6280,10 +6948,10 @@ index 11eb9c7ec3ec68f8b9ea925b0737e290797de17d..2f097d89c589de4d4a14738dcfea343c
  	case CW_SEND_CALL:
 diff --git a/tests/host/uiExplorerTest.c b/tests/host/uiExplorerTest.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..109a55883fcdb5f398cd4c557b6b21396937a9ca
+index 0000000000000000000000000000000000000000..c3a950a1e36bc7cddeeaf2be511c7d5adc95a2e1
 --- /dev/null
 +++ b/tests/host/uiExplorerTest.c
-@@ -0,0 +1,741 @@
+@@ -0,0 +1,763 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Copyright (c) 2026 Tyrell
 +// Band waterfall, Night watch and Spirit box through the UI simulator. With a directory as argument it also saves the
@@ -6309,6 +6977,7 @@ index 0000000000000000000000000000000000000000..109a55883fcdb5f398cd4c557b6b2139
 +
 +extern uint8_t sim_hunt_sound;
 +
++#include "radio/pc_rx.h"
 +#include "radio/smartscan.h"
 +#include "satellite/globe.h"
 +#include "satellite/orbit.h"
@@ -6978,12 +7647,33 @@ index 0000000000000000000000000000000000000000..109a55883fcdb5f398cd4c557b6b2139
 +	sat_n = 0;
 +}
 +
++// A computer takes the receiver: the Home waterfall lets go of it, the radio says so, and it listens again afterwards
++static void pc_test(const sim_geom_t *g)
++{
++	sim_reset(g, SIM_MAP_K);
++	radio_view_t *v = (radio_view_t *)sim_view();
++	v->ch.mode = RADIO_MODE_FM;
++	run("wait:600");
++	ui_home_wf_toggle();
++	run("wait:3500");
++	CHECK(v->cw.active && v->cw.data_rx == 7);
++	pc_rx_on = true;
++	run("wait:200 expect:shows=PC_receiver");
++	CHECK(!v->cw.active);
++	pc_rx_on = false;
++	run("wait:900 expect:shows=PC_receiver_off");
++	CHECK(v->cw.active);
++	ui_home_wf_toggle();
++	run("wait:900");
++}
++
 +int main(int argc, char **argv)
 +{
 +	globe_math_test();
 +	shots = argc > 1 ? argv[1] : NULL;
 +	const sim_geom_t *dm32 = sim_geom_find("240x320i10x5");
 +	waterfall_test(dm32);
++	pc_test(dm32);
 +	night_test(dm32);
 +	spirit_test(dm32);
 +	hunter_test(dm32);

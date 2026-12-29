@@ -3,6 +3,7 @@
 <h1 align="center">Tyrell for the DM-32UV</h1>
 
 <p align="center">
+<a href="https://hrasvx.github.io/Tyrell-DM32UV/"><b>Tyrell SDR</b></a> &nbsp;·&nbsp;
 <a href="docs/explorer-tools.md"><b>What the tools do</b></a> &nbsp;·&nbsp;
 <a href="#build-it"><b>Build it</b></a> &nbsp;·&nbsp;
 <a href="#credits"><b>Credits</b></a> &nbsp;·&nbsp;
@@ -33,6 +34,16 @@ The pictures come from the PC simulator, which draws the same screens as the rad
 > [!WARNING]
 > Experimental, at your own risk. Back up the radio first, and transmit only where your license allows it.
 > Several tools have only been tested in the simulator: [see which](docs/explorer-tools.md).
+
+## Tyrell SDR: the radio on a PC screen
+
+**[Open Tyrell SDR](https://hrasvx.github.io/Tyrell-DM32UV/)** in Chrome or Edge on a computer. **Try without a radio** shows it with made-up signals.
+
+<a href="https://hrasvx.github.io/Tyrell-DM32UV/"><img src="docs/img/tyrell-sdr.png" alt="Tyrell SDR in the browser: a band waterfall, the sound of the tuned frequency and the list of heard signals"></a>
+
+It sweeps a band over the programming cable and draws the waterfall. Click a signal to hear it, drag to zoom, record to a
+.wav file. The radio needs firmware built from this repository. It is not a wideband SDR: the radio measures one frequency
+after another, about 30 a second, so short signals can be missed. It never transmits. [More about it](docs/tyrell-sdr.md)
 
 ## Build it
 
